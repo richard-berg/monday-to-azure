@@ -18,8 +18,9 @@ edited. Each season's board needs its own webhooks. After updating `DEFAULT_BOAR
     .venv/Scripts/python.exe setup_webhooks.py list
     .venv/Scripts/python.exe setup_webhooks.py create
 
-Then use `setup_webhooks.py delete` to remove any that `list` showed, since they were copied
-from last season's board.
+Then remove any that `list` showed, since they were copied from last season's board, and last
+season's own webhooks too. If `setup_webhooks.py delete` can't remove them, use the board's
+integrations page on Monday.com.
 
 ## Testing & upgrades
 

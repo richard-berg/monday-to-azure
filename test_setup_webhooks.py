@@ -44,6 +44,16 @@ class SetupWebhooksTests(FakeCloudTestCase):
             await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook")
         self.assertEqual(self.created, [])
 
+    async def test_reports_webhooks_that_were_not_deleted(self):
+        def delete(call: Call):
+            id = call.json["variables"]["id"]
+            return {"data": {"delete_webhook": {"id": id} if id != "2" else None}}
+
+        self.route("POST", "api.monday.com/v2", delete)
+        with self.assertRaisesRegex(RuntimeError, "did not delete 2\\."):
+            await setup_webhooks.delete_webhooks("monday!", ["1", "2", "3"])
+        self.assertEqual(len(self.calls), 3)
+
     async def test_errors_are_raised(self):
         self.route("POST", "api.monday.com/v2", {"errors": [{"message": "Not authorized"}]})
         with self.assertRaisesRegex(RuntimeError, "Not authorized"):
