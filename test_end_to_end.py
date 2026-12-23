@@ -392,6 +392,23 @@ class PushToGaggleTests(SyncTestCase):
         (put,) = self.calls_to(GAGGLE, "PUT")
         self.assertEqual(put.json, [{"email": ZOE.email, "name": "Zoë Alto"}])
 
+    async def test_changed_name_is_updated(self):
+        self.gaggle_names["altos"][ZOE.email] = "Zoë Maiden-Name"
+        path = self._url("altos", f"member/{ZOE.email}")
+        self.route("POST", GAGGLE + path, None)
+
+        await self.activity("push_to_gaggle", ROSTER)
+
+        self.assertEqual(self.writes_to(GAGGLE), [("POST", path)])
+        (post,) = self.calls_to(GAGGLE, "POST")
+        self.assertEqual(post.json, {"email": ZOE.email, "name": "Zoë Alto"})
+
+    async def test_names_missing_from_roster_are_not_erased(self):
+        email = min(USERS_IN_EVERY_EMAIL_LIST)
+        self.gaggle_names["altos"][email] = "Named In Gaggle"
+        await self.activity("push_to_gaggle", ROSTER)
+        self.assertEqual(self.writes_to(GAGGLE), [])
+
 
 class OrchestrationTests(SyncTestCase):
     async def test_full_sync(self):
