@@ -9,6 +9,7 @@ Anything a test didn't explicitly route is an error, so tests can't touch produc
 
 import asyncio
 import gc
+import inspect
 import json
 import os
 import time
@@ -116,6 +117,8 @@ class FakeCloudTestCase(IsolatedAsyncioTestCase):
         if callable(reply):
             try:
                 reply = reply(call)
+                if inspect.isawaitable(reply):
+                    reply = await reply
             except Exception as e:
                 self.unexpected.append(f"{' '.join(key)}: {e!r}")
                 return web.json_response({"error": {"code": "Rejected", "message": repr(e)}}, status=400)
