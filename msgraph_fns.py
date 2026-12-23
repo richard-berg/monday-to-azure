@@ -1,7 +1,8 @@
 import asyncio
 
 import logging
-
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
 
 from asyncio_pool import AioPool
 from azure.identity.aio import DefaultAzureCredential
@@ -52,9 +53,11 @@ MAX_USERS = 999
 MIN_USERS = 10
 
 
-async def _create_client() -> GraphServiceClient:
+@asynccontextmanager
+async def _create_client() -> AsyncIterator[GraphServiceClient]:
+    # The client needs its credential to stay open for as long as it's making requests
     async with DefaultAzureCredential() as credential:
-        return GraphServiceClient(credentials=credential, scopes=MSGRAPH_SCOPES)
+        yield GraphServiceClient(credentials=credential, scopes=MSGRAPH_SCOPES)
 
 
 async def _get_aad_users(client: GraphServiceClient, fields) -> list[User]:
@@ -89,28 +92,27 @@ async def upsert_aad_users(roster: list[MondayUser]) -> dict[str, str]:
 
     Returns a map from email address -> AAD directory ID
     """
-    client = await _create_client()
+    async with _create_client() as client:
+        roster_users = [_monday_user_to_msgraph_user(u) for u in roster]
+        aad_users = await _get_aad_users(client, USER_FIELDS)
+        email_to_aad_user = {u.mail: u for u in aad_users}
+        email_to_aad_directory_id = {u.mail: u.id for u in aad_users}
 
-    roster_users = [_monday_user_to_msgraph_user(u) for u in roster]
-    aad_users = await _get_aad_users(client, USER_FIELDS)
-    email_to_aad_user = {u.mail: u for u in aad_users}
-    email_to_aad_directory_id = {u.mail: u.id for u in aad_users}
+        async def upsert_aad_user(roster_user: User) -> None:
+            if not roster_user.mail:
+                logging.warn(f"'{roster_user.display_name}' has no email address -- skipping!")
+                return
+            try:
+                aad_user = email_to_aad_user[roster_user.mail]
+            except KeyError:
+                new_user_id = await _create_AAD_guest(client, roster_user.mail, roster_user.display_name)
+                aad_user = User(id=new_user_id, mail=roster_user.mail)
+                email_to_aad_directory_id[aad_user.mail] = aad_user.id
 
-    async def upsert_aad_user(roster_user: User) -> None:
-        if not roster_user.mail:
-            logging.warn(f"'{roster_user.display_name}' has no email address -- skipping!")
-            return
-        try:
-            aad_user = email_to_aad_user[roster_user.mail]
-        except KeyError:
-            new_user_id = await _create_AAD_guest(client, roster_user.mail, roster_user.display_name)
-            aad_user = User(id=new_user_id, mail=roster_user.mail)
-            email_to_aad_directory_id[aad_user.mail] = aad_user.id
+            await _update_AAD_user_if_necessary(client, aad_user, roster_user)
 
-        await _update_AAD_user_if_necessary(client, aad_user, roster_user)
-
-    await _run_concurrently(upsert_aad_user, roster_users)
-    return email_to_aad_directory_id
+        await _run_concurrently(upsert_aad_user, roster_users)
+        return email_to_aad_directory_id
 
 
 async def _run_concurrently(fn, iterable):
@@ -195,53 +197,52 @@ async def _update_AAD_user_extensions(client: GraphServiceClient, aad_user: User
 
 
 async def sync_all_group_membership(roster: list[MondayUser], email_to_user_id: dict[str, str] = {}) -> None:
-    client = await _create_client()
+    async with _create_client() as client:
+        if not email_to_user_id:
+            aad_users = await _get_aad_users(client, USER_KEYS)
+            email_to_user_id = {u.mail: u.id for u in aad_users}
 
-    if not email_to_user_id:
-        aad_users = await _get_aad_users(client, USER_KEYS)
-        email_to_user_id = {u.mail: u.id for u in aad_users}
+        aad_groups = await _get_aad_groups(client)
+        email_prefix_to_aad_group = {g.mail.split("@")[0]: g for g in aad_groups}
 
-    aad_groups = await _get_aad_groups(client)
-    email_prefix_to_aad_group = {g.mail.split("@")[0]: g for g in aad_groups}
+        async def add_group_member(group: Group, email: str) -> None:
+            try:
+                user_id = email_to_user_id[email]
+            except KeyError:
+                logging.warn(f"Cannot add '{email}' to {group.display_name} because it's not in AAD!")
+                return
 
-    async def add_group_member(group: Group, email: str) -> None:
-        try:
+            logging.info(f"Will add {email} to {group.display_name}")
+            request_body = ReferenceCreate()
+            request_body.odata_id = f"https://graph.microsoft.com/v1.0/directoryObjects/{user_id}"
+            await client.groups.by_group_id(group.id).members.ref.post(body=request_body)
+            logging.info(f"Added {email} to {group.display_name}")
+
+        async def remove_group_member(group: Group, email: str) -> None:
+            logging.info(f"Will remove {email} from {group.display_name}")
             user_id = email_to_user_id[email]
-        except KeyError:
-            logging.warn(f"Cannot add '{email}' to {group.display_name} because it's not in AAD!")
-            return
+            await client.groups.by_group_id(group.id).members.by_directory_object_id(user_id).ref.delete()
+            logging.info(f"Removed {email} from {group.display_name}")
 
-        logging.info(f"Will add {email} to {group.display_name}")
-        request_body = ReferenceCreate()
-        request_body.odata_id = f"https://graph.microsoft.com/v1.0/directoryObjects/{user_id}"
-        await client.groups.by_group_id(group.id).members.ref.post(body=request_body)
-        logging.info(f"Added {email} to {group.display_name}")
+        async def sync_one_group_membership(email_list: EmailList, pool: AioPool) -> None:
+            aad_group = email_prefix_to_aad_group[email_list.email_prefix]
+            current_members = await _get_aad_group_members(client, aad_group)
 
-    async def remove_group_member(group: Group, email: str) -> None:
-        logging.info(f"Will remove {email} from {group.display_name}")
-        user_id = email_to_user_id[email]
-        await client.groups.by_group_id(group.id).members.by_directory_object_id(user_id).ref.delete()
-        logging.info(f"Removed {email} from {group.display_name}")
+            current_emails = {m.mail for m in current_members}
+            roster_emails = {u.email for u in roster if email_list.roster_filter(u)}
+            target_emails = roster_emails | USERS_IN_EVERY_EMAIL_LIST
+            emails_to_add = target_emails - current_emails
+            emails_to_remove = current_emails - target_emails
 
-    async def sync_one_group_membership(email_list: EmailList, pool: AioPool) -> None:
-        aad_group = email_prefix_to_aad_group[email_list.email_prefix]
-        current_members = await _get_aad_group_members(client, aad_group)
+            for email in emails_to_add:
+                pool.spawn_n(add_group_member(aad_group, email))
 
-        current_emails = {m.mail for m in current_members}
-        roster_emails = {u.email for u in roster if email_list.roster_filter(u)}
-        target_emails = roster_emails | USERS_IN_EVERY_EMAIL_LIST
-        emails_to_add = target_emails - current_emails
-        emails_to_remove = current_emails - target_emails
+            for email in emails_to_remove:
+                pool.spawn_n(remove_group_member(aad_group, email))
 
-        for email in emails_to_add:
-            pool.spawn_n(add_group_member(aad_group, email))
-
-        for email in emails_to_remove:
-            pool.spawn_n(remove_group_member(aad_group, email))
-
-    async with AioPool(size=MAX_CONCURRENCY) as pool:
-        for email_list in EMAIL_LISTS:
-            pool.spawn_n(sync_one_group_membership(email_list, pool))
+        async with AioPool(size=MAX_CONCURRENCY) as pool:
+            for email_list in EMAIL_LISTS:
+                pool.spawn_n(sync_one_group_membership(email_list, pool))
 
 
 async def _get_aad_groups(client: GraphServiceClient) -> list[Group]:
@@ -268,24 +269,24 @@ async def _get_aad_group_members(client: GraphServiceClient, group: Group) -> li
 
 
 async def get_group_member_names(email_prefix: str) -> list[str]:
-    client = await _create_client()
-    request_configuration = GroupsRequestBuilder.GroupsRequestBuilderGetRequestConfiguration(
-        query_parameters=GroupsRequestBuilder.GroupsRequestBuilderGetQueryParameters(
-            select=["id", "mail"], filter=f"startsWith(mail, '{email_prefix}@')"
-        ),
-    )
-    groups = await client.groups.get(request_configuration=request_configuration)
-    if len(groups.value) != 1:
-        raise ValueError(f"Could not find unique group with email prefix {email_prefix}@")
-    group = groups.value[0]
-    members = await _get_aad_group_members(client, group)
-    return [u.display_name for u in members]
+    async with _create_client() as client:
+        request_configuration = GroupsRequestBuilder.GroupsRequestBuilderGetRequestConfiguration(
+            query_parameters=GroupsRequestBuilder.GroupsRequestBuilderGetQueryParameters(
+                select=["id", "mail"], filter=f"startsWith(mail, '{email_prefix}@')"
+            ),
+        )
+        groups = await client.groups.get(request_configuration=request_configuration)
+        if len(groups.value) != 1:
+            raise ValueError(f"Could not find unique group with email prefix {email_prefix}@")
+        group = groups.value[0]
+        members = await _get_aad_group_members(client, group)
+        return [u.display_name for u in members]
 
 
 async def get_group_email_prefixes() -> list[str]:
-    client = await _create_client()
-    groups = await _get_aad_groups(client)
-    return [g.mail.split("@")[0] for g in groups]
+    async with _create_client() as client:
+        groups = await _get_aad_groups(client)
+        return [g.mail.split("@")[0] for g in groups]
 
 
 async def main():

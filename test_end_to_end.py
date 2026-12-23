@@ -1,0 +1,446 @@
+"""Runs every deployed function against fake_cloud, from Monday.com's raw response to the
+resulting Entra ID (AAD) & Gaggle updates.
+
+These are the tests to trust when upgrading Python or any dependency.
+"""
+
+import json
+from typing import Any
+
+import azure.functions as func
+from aiohttp import web
+from azure.durable_functions.models.utils import http_utils
+from azure.functions.durable_functions import ActivityTriggerConverter
+from azure.functions.meta import Datum
+from azure.functions.timer import TimerRequest
+
+import function_app
+from email_lists import EMAIL_LISTS, USERS_IN_EVERY_EMAIL_LIST
+from fake_cloud import Call, FakeCloudTestCase
+from monday_fns import MondayUser
+
+GRAPH = "graph.microsoft.com"
+GAGGLE = "api.gaggle.email"
+EXTENSION = "com.cantorinewyork.sync"
+DEFAULT_BOARD = 18414062540
+ORCHESTRATOR = "monday_sync_orchestrator"
+
+FUNCTIONS = {f.get_function_name(): f for f in function_app.app.get_functions()}
+
+# What the Functions host passes to a durable_client_input
+DURABLE_CLIENT = json.dumps(
+    {
+        "taskHubName": "TestHub",
+        "creationUrls": {"createNewInstancePostUri": "http://durable.test/start"},
+        "managementUrls": {
+            "id": "INSTANCEID",
+            "statusQueryGetUri": "http://durable.test/instances/INSTANCEID?code=key",
+        },
+        "baseUrl": "http://durable.test/webhooks/durabletask",
+        "requiredQueryStringParameters": "code=key",
+        "rpcBaseUrl": "http://durable.test/durabletask/",
+    }
+)
+
+
+def _user(name: str, voice_part: str, **overrides: str) -> MondayUser:
+    fields = dict(chorus_emails="Yes", social_emails="", section_leader="", section_coordinator="")
+    return MondayUser(name=name, email=f"{name.split()[0].lower()}@example.com", voice_part=voice_part, **(fields | overrides))
+
+
+SAM = _user("Sam Soprano", "Soprano 1", social_emails="Yes", section_leader="Yes")
+ZOE = _user("Zoë Alto", "Alto 2")
+TESS = _user("Tess Tenor", "Tenor 1", section_coordinator="Yes")
+BEN = _user("Ben Bass", "Bass 2")
+QUIET = _user("Quinn Quiet", "Alto 1", chorus_emails="")
+ROSTER = [SAM, ZOE, TESS, BEN, QUIET]
+
+# Which roster members belong to each list, besides USERS_IN_EVERY_EMAIL_LIST
+EXPECTED_LISTS = {
+    "active": [SAM, ZOE, TESS, BEN],
+    "social": [SAM],
+    "sectionleaders": [SAM],
+    "sectioncoordinators": [TESS],
+    "sopranos": [SAM],
+    "altos": [ZOE],
+    "tenors": [TESS],
+    "basses": [BEN],
+}
+
+
+class SyncTestCase(FakeCloudTestCase):
+    """Upstreams start out perfectly in sync with ROSTER; each test then perturbs something"""
+
+    maxDiff = None
+    secrets = {"monday-api-key": "monday!", "gaggle-api-key": "gaggle!"}
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.roster = list(ROSTER)
+        self.boards_queried: list[Any] = []
+        self.aad_users = {u.email: _aad_user(u) for u in ROSTER}
+        for email in USERS_IN_EVERY_EMAIL_LIST | {"former@example.com"}:
+            self.aad_users[email] = {"id": _user_id(email), "mail": email, "displayName": email.split("@")[0]}
+        self.group_emails = {
+            name: {u.email for u in users} | USERS_IN_EVERY_EMAIL_LIST for name, users in EXPECTED_LISTS.items()
+        }
+        names = {u.email: u.name for u in ROSTER}
+        self.gaggle_names = {
+            name: {email: names.get(email, "") for email in emails} for name, emails in self.group_emails.items()
+        }
+
+        self.route("POST", "api.monday.com/v2", self._monday)
+        self.route("GET", f"{GRAPH}/v1.0/users", self._users)
+        self.route("GET", f"{GRAPH}/v1.0/groups", self._groups)
+        for name in EXPECTED_LISTS:
+            self.route("GET", f"{GRAPH}/v1.0/groups/id-{name}/members", self._group_members)
+            self.route("GET", f"{GAGGLE}/api/v3/group/{name}@gaggle.cantorinewyork.com/members", self._gaggle_members)
+
+    async def activity(self, name: str, payload: Any) -> Any:
+        """Runs an activity as the Durable Functions host would, i.e. with JSON in & JSON out"""
+        encoded = ActivityTriggerConverter.encode(payload, expected_type=None)
+        function = FUNCTIONS[name]
+        param = function.get_trigger().get_dict_repr()["name"]
+        argument = ActivityTriggerConverter.decode(Datum(encoded.value, "json"), trigger_metadata=None)
+        result = await function.get_user_function()(**{param: argument})
+        encoded = ActivityTriggerConverter.encode(result, expected_type=None)
+        return ActivityTriggerConverter.decode(Datum(encoded.value, "json"), trigger_metadata=None)
+
+    def writes_to(self, host: str) -> list[tuple[str, str]]:
+        calls = self.calls_to(host, "POST", "PUT", "PATCH", "DELETE")
+        return sorted((c.method, c.url.path) for c in calls)
+
+    def _monday(self, call: Call):
+        assert call.headers["authorization"] == "monday!"
+        self.boards_queried.append(call.json["variables"]["boardId"])
+        return _monday_board(self.roster)
+
+    def _check_graph_auth(self, call: Call) -> None:
+        assert call.headers["authorization"] == "Bearer token-for-graph.microsoft.com"
+
+    def _users(self, call: Call):
+        self._check_graph_auth(call)
+        users = list(self.aad_users.values())
+        if "$skiptoken" in call.url.query:
+            return {"value": users[7:]}
+        assert call.url.query["$expand"] == "extensions"
+        assert {"id", "mail", "displayName", "department"} <= set(call.url.query["$select"].split(","))
+        return {"value": users[:7], "@odata.nextLink": f"https://{GRAPH}/v1.0/users?$skiptoken=page2"}
+
+    def _groups(self, call: Call):
+        self._check_graph_auth(call)
+        groups = [
+            {"id": f"id-{name}", "displayName": name.title(), "mail": f"{name}@cantorinewyork.com"}
+            for name in EXPECTED_LISTS
+        ]
+        if "$filter" in call.url.query:
+            groups = [g for g in groups if call.url.query["$filter"] == f"startsWith(mail, '{g['mail'].split('@')[0]}@')"]
+        return {"value": groups}
+
+    def _group_members(self, call: Call):
+        self._check_graph_auth(call)
+        emails = sorted(self.group_emails[call.url.path.split("/")[3].removeprefix("id-")])
+        return {"value": [{"@odata.type": "#microsoft.graph.user", **self.aad_users[e]} for e in emails]}
+
+    def _gaggle_members(self, call: Call):
+        assert call.headers["x-api-key"] == "gaggle!"
+        members = self.gaggle_names[call.url.path.split("/")[4].split("@")[0]]
+        return web.json_response([{"email": e, "name": n, "deliveryMode": "all"} for e, n in members.items()])
+
+
+def _user_id(email: str) -> str:
+    return "id-" + email.split("@")[0]
+
+
+def _aad_user(user: MondayUser) -> dict:
+    return {
+        "id": _user_id(user.email),
+        "mail": user.email,
+        "displayName": user.name,
+        "department": user.voice_part,
+        "extensions": [{"@odata.type": "#microsoft.graph.openTypeExtension", "id": EXTENSION, **_extension(user)}],
+    }
+
+
+def _extension(user: MondayUser) -> dict:
+    fields = ("chorus_emails", "social_emails", "section_leader", "section_coordinator")
+    return {"extensionName": EXTENSION, **{f: getattr(user, f) for f in fields}}
+
+
+def _monday_board(roster: list[MondayUser]) -> dict:
+    items = [
+        {
+            "name": u.name,
+            "column_values": [
+                {"column": {"title": "Email"}, "text": u.email},
+                {"column": {"title": "Voice Part"}, "text": u.voice_part},
+                {"column": {"title": "Chorus Emails"}, "text": u.chorus_emails},
+                {"column": {"title": "Social Emails"}, "text": u.social_emails},
+                {"column": {"title": "Section Leader"}, "text": u.section_leader},
+                {"column": {"title": "Section Coordinator"}, "text": u.section_coordinator},
+                {"column": {"title": "Dec 20, 2026"}, "text": "Yes"},
+            ],
+        }
+        for u in roster
+    ]
+    return {"data": {"boards": [{"items_page": {"items": items}}]}}
+
+
+class FunctionRegistrationTests(SyncTestCase):
+    def test_every_function_is_indexed_with_its_bindings(self):
+        """An app whose functions fail to index deploys "successfully", and then does nothing"""
+        actual = {
+            name: sorted(b.get_dict_repr()["type"] for b in function.get_bindings())
+            for name, function in FUNCTIONS.items()
+        }
+        self.assertEqual(
+            actual,
+            {
+                "get_group_members": ["http", "httpTrigger"],
+                "get_groups": ["http", "httpTrigger"],
+                "monday_webhook": ["durableClient", "http", "httpTrigger"],
+                "scheduled_sync": ["durableClient", "timerTrigger"],
+                "monday_sync_orchestrator": ["orchestrationTrigger"],
+                "pull_from_monday": ["activityTrigger"],
+                "push_to_aad": ["activityTrigger"],
+                "push_to_gaggle": ["activityTrigger"],
+            },
+        )
+
+    def test_triggers(self):
+        def trigger(name: str) -> dict:
+            return FUNCTIONS[name].get_trigger().get_dict_repr()
+
+        self.assertEqual(trigger("scheduled_sync")["schedule"], "42 42 */6 * * *")
+        self.assertEqual(trigger("monday_webhook")["route"], "monday-webhook")
+        self.assertEqual(trigger("get_groups")["route"], "groups")
+        self.assertEqual(trigger("get_group_members")["route"], "group/{group:alpha}")
+
+
+class HttpFunctionTests(SyncTestCase):
+    async def _get(self, name: str, **route_params: str) -> func.HttpResponse:
+        req = func.HttpRequest("GET", "https://localhost/api", body=b"", route_params=route_params)
+        return await FUNCTIONS[name].get_user_function()(req=req)
+
+    async def test_get_groups(self):
+        response = await self._get("get_groups")
+        self.assertEqual(response.get_body().decode().split("\n"), sorted(EXPECTED_LISTS))
+
+    async def test_get_group_members(self):
+        response = await self._get("get_group_members", group="altos")
+        names = response.get_body().decode().split("\n")
+        self.assertIn("Zoë Alto", names)
+        self.assertEqual(len(names), 1 + len(USERS_IN_EVERY_EMAIL_LIST))
+
+    async def test_unknown_group_is_404(self):
+        self.assertEqual((await self._get("get_group_members", group="kazoos")).status_code, 404)
+
+
+class StartOrchestrationTests(SyncTestCase):
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.route(
+            "POST",
+            f"durable.test/durabletask/orchestrators/{ORCHESTRATOR}",
+            lambda call: web.json_response({"id": "abc123"}, status=202),
+        )
+        self.addAsyncCleanup(self._close_shared_session)
+
+    async def _close_shared_session(self) -> None:
+        """Newer versions share one session per process, but each test has its own event loop"""
+        session = getattr(http_utils, "_client_session", None)
+        if session is not None:
+            await session.close()
+
+    def _started_with(self) -> list[Any]:
+        # The client sends its input as a string of JSON, itself encoded as JSON
+        return [json.loads(c.json) for c in self.calls_to("durable.test", "POST")]
+
+    async def test_timer(self):
+        function = FUNCTIONS["scheduled_sync"].get_user_function()
+        await function(mytimer=TimerRequest(past_due=False), client=DURABLE_CLIENT)
+        self.assertEqual(self._started_with(), [{}])
+
+    async def test_webhook_starts_sync_and_echoes_challenge(self):
+        body = json.dumps({"challenge": "echo me", "event": {"boardId": 42}}).encode()
+        req = func.HttpRequest("POST", "https://monday-sync.test/api/monday-webhook", body=body)
+        response = await FUNCTIONS["monday_webhook"].get_user_function()(req=req, client=DURABLE_CLIENT)
+
+        self.assertEqual(self._started_with(), [{"boardId": 42}])
+        self.assertEqual(response.status_code, 202)
+        payload = json.loads(response.get_body())
+        self.assertEqual(payload["challenge"], "echo me")
+        self.assertEqual(payload["id"], "abc123")
+
+    async def test_webhook_tolerates_garbage(self):
+        req = func.HttpRequest("POST", "https://monday-sync.test/api/monday-webhook", body=b"not json")
+        response = await FUNCTIONS["monday_webhook"].get_user_function()(req=req, client=DURABLE_CLIENT)
+        self.assertEqual(self._started_with(), [{}])
+        self.assertEqual(json.loads(response.get_body())["challenge"], "")
+
+
+class PullFromMondayTests(SyncTestCase):
+    async def test_roster_survives_the_trip_between_activities(self):
+        self.assertEqual(await self.activity("pull_from_monday", {}), ROSTER)
+        self.assertEqual(self.boards_queried, [DEFAULT_BOARD])
+
+    async def test_board_from_webhook(self):
+        await self.activity("pull_from_monday", {"boardId": 42})
+        self.assertEqual(self.boards_queried, [42])
+
+
+class PushToAadTests(SyncTestCase):
+    async def test_no_writes_when_already_in_sync(self):
+        await self.activity("push_to_aad", ROSTER)
+        self.assertEqual(self.writes_to(GRAPH), [])
+
+    async def test_new_singer_is_invited_and_added_to_groups(self):
+        newbie = _user("New Comer", "Alto 1")
+        self.route("POST", f"{GRAPH}/v1.0/invitations", {"invitedUser": {"id": "id-new"}})
+        self.route("PATCH", f"{GRAPH}/v1.0/users/id-new", None)
+        self.route("POST", f"{GRAPH}/v1.0/users/id-new/extensions", _extension(newbie))
+        for group in ("active", "altos"):
+            self.route("POST", f"{GRAPH}/v1.0/groups/id-{group}/members/$ref", None)
+
+        await self.activity("push_to_aad", ROSTER + [newbie])
+
+        bodies = {(c.method, c.url.path): c.json for c in self.calls_to(GRAPH, "POST", "PATCH")}
+        reference = {"@odata.id": f"https://{GRAPH}/v1.0/directoryObjects/id-new"}
+        extension = bodies.pop(("POST", "/v1.0/users/id-new/extensions"))
+        self.assertEqual({k: v for k, v in extension.items() if k in _extension(newbie)}, _extension(newbie))
+        patch = bodies.pop(("PATCH", "/v1.0/users/id-new"))
+        self.assertEqual(
+            {k: v for k, v in patch.items() if k != "@odata.type"},
+            {"displayName": "New Comer", "department": "Alto 1"},
+        )
+        self.assertEqual(
+            bodies,
+            {
+                ("POST", "/v1.0/invitations"): {
+                    "invitedUserEmailAddress": "new@example.com",
+                    "invitedUserDisplayName": "New Comer",
+                    "inviteRedirectUrl": "https://sync.cantorinewyork.com",
+                    "sendInvitationMessage": False,
+                },
+                ("POST", "/v1.0/groups/id-active/members/$ref"): reference,
+                ("POST", "/v1.0/groups/id-altos/members/$ref"): reference,
+            },
+        )
+
+    async def test_changed_singer_is_patched_and_moved(self):
+        moved = _user("Ben Bass", "Tenor 2", social_emails="Yes")
+        self.route("PATCH", f"{GRAPH}/v1.0/users/id-ben", None)
+        self.route("PATCH", f"{GRAPH}/v1.0/users/id-ben/extensions/{EXTENSION}", None)
+        self.route("POST", f"{GRAPH}/v1.0/groups/id-tenors/members/$ref", None)
+        self.route("POST", f"{GRAPH}/v1.0/groups/id-social/members/$ref", None)
+        self.route("DELETE", f"{GRAPH}/v1.0/groups/id-basses/members/id-ben/$ref", None)
+
+        await self.activity("push_to_aad", [moved if u is BEN else u for u in ROSTER])
+
+        self.assertEqual(
+            self.writes_to(GRAPH),
+            [
+                ("DELETE", "/v1.0/groups/id-basses/members/id-ben/$ref"),
+                ("PATCH", "/v1.0/users/id-ben"),
+                ("PATCH", f"/v1.0/users/id-ben/extensions/{EXTENSION}"),
+                ("POST", "/v1.0/groups/id-social/members/$ref"),
+                ("POST", "/v1.0/groups/id-tenors/members/$ref"),
+            ],
+        )
+        patches = {c.url.path: c.json for c in self.calls_to(GRAPH, "PATCH")}
+        self.assertEqual(patches["/v1.0/users/id-ben"]["department"], "Tenor 2")
+        self.assertNotIn("displayName", patches["/v1.0/users/id-ben"])
+        self.assertEqual(patches[f"/v1.0/users/id-ben/extensions/{EXTENSION}"]["social_emails"], "Yes")
+
+    async def test_departed_member_is_removed(self):
+        self.group_emails["active"].add("former@example.com")
+        self.route("DELETE", f"{GRAPH}/v1.0/groups/id-active/members/id-former/$ref", None)
+        await self.activity("push_to_aad", ROSTER)
+        self.assertEqual(self.writes_to(GRAPH), [("DELETE", "/v1.0/groups/id-active/members/id-former/$ref")])
+
+    async def test_refuses_to_proceed_if_directory_looks_empty(self):
+        self.aad_users = dict(list(self.aad_users.items())[:3])
+        with self.assertRaisesRegex(RuntimeError, "Failed to query users"):
+            await self.activity("push_to_aad", ROSTER)
+        self.assertEqual(self.writes_to(GRAPH), [])
+
+
+class PushToGaggleTests(SyncTestCase):
+    def _url(self, group: str, suffix: str) -> str:
+        return f"/api/v3/group/{group}@gaggle.cantorinewyork.com/{suffix}"
+
+    async def test_no_writes_when_already_in_sync(self):
+        await self.activity("push_to_gaggle", ROSTER)
+        self.assertEqual(self.writes_to(GAGGLE), [])
+        self.assertEqual(len(self.calls_to(GAGGLE, "GET")), len(EMAIL_LISTS))
+
+    async def test_add_and_remove(self):
+        del self.gaggle_names["altos"][ZOE.email]
+        self.gaggle_names["active"]["former@example.com"] = "Former Member"
+        self.route("PUT", GAGGLE + self._url("altos", "members"), None)
+        self.route("DELETE", GAGGLE + self._url("active", "member/former@example.com"), None)
+
+        await self.activity("push_to_gaggle", ROSTER)
+
+        self.assertEqual(
+            self.writes_to(GAGGLE),
+            [
+                ("DELETE", self._url("active", "member/former@example.com")),
+                ("PUT", self._url("altos", "members")),
+            ],
+        )
+        (put,) = self.calls_to(GAGGLE, "PUT")
+        self.assertEqual(put.json, [{"email": ZOE.email, "name": "Zoë Alto"}])
+
+
+class OrchestrationTests(SyncTestCase):
+    async def test_full_sync(self):
+        """Replays the orchestrator as the Durable Functions host would, running each activity it asks for"""
+        orchestrate = FUNCTIONS[ORCHESTRATOR].get_user_function()
+        history = [_event(12), _event(0, Name=ORCHESTRATOR, Input="{}", Version=None)]
+        activities_run: list[str] = []
+
+        for _ in range(10):
+            state = json.loads(orchestrate(func.OrchestrationContext(_orchestration_context(history))))
+            self.assertIsNone(state.get("error"))
+            if state["isDone"]:
+                break
+            # Activities with a retry policy come wrapped in a compound action
+            (action,) = state["actions"][0][-1]["compoundActions"]
+            name, task_id = action["functionName"], len(activities_run)
+            activities_run.append(name)
+            result = await self._run_from_json(name, action["input"])
+            history += [
+                _event(4, task_id, Name=name),
+                _event(13),
+                _event(12),
+                _event(5, TaskScheduledId=task_id, Result=result),
+            ]
+
+        self.assertTrue(state["isDone"])
+        self.assertEqual(state["output"], [])
+        self.assertEqual(activities_run, ["pull_from_monday", "push_to_gaggle", "push_to_aad"])
+        self.assertEqual(self.writes_to(GRAPH) + self.writes_to(GAGGLE), [])
+
+    async def _run_from_json(self, name: str, payload: str) -> str:
+        decoded = ActivityTriggerConverter.decode(Datum(payload, "json"), trigger_metadata=None)
+        result = await self.activity(name, decoded)
+        return ActivityTriggerConverter.encode(result, expected_type=None).value
+
+
+def _event(event_type: int, event_id: int = -1, **fields: Any) -> dict:
+    timestamp = "2026-10-09T02:00:00.0000000Z"
+    return {"EventType": event_type, "EventId": event_id, "IsPlayed": False, "Timestamp": timestamp, **fields}
+
+
+def _orchestration_context(history: list[dict]) -> str:
+    return json.dumps(
+        {
+            "history": history,
+            "input": "{}",
+            "instanceId": "abc123",
+            "isReplaying": False,
+            "parentInstanceId": None,
+            "upperSchemaVersion": 2,
+        }
+    )
