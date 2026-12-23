@@ -15,7 +15,7 @@ Set up for the managed identity via: https://powers-hell.com/2022/09/12/authenti
     .venv/Scripts/python.exe -m unittest
 
 Dependencies are deliberately unpinned, so run the tests against the latest versions
-before deploying: `pip install --upgrade --upgrade-strategy eager -r requirements.txt`.
+before deploying: `pip install --upgrade --upgrade-strategy eager -r requirements-dev.txt`.
 
 `test_end_to_end.py` runs every deployed function using the real libraries, redirecting
 their network traffic to a local fake of Monday.com, Gaggle, Key Vault, managed identity,

@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# The part of the Azure Functions host that loads our code; see test_azure_can_load_every_function.
+# Azure provides it in production, so it doesn't belong in requirements.txt.
+azure-functions-runtime; python_version >= "3.13"

@@ -5,7 +5,10 @@ These are the tests to trust when upgrading Python or any dependency.
 """
 
 import json
+import sys
 from typing import Any
+from unittest import skipIf
+from unittest.mock import MagicMock
 
 import azure.functions as func
 from aiohttp import web
@@ -206,6 +209,19 @@ class FunctionRegistrationTests(SyncTestCase):
                 "push_to_gaggle": ["activityTrigger"],
             },
         )
+
+    @skipIf(sys.version_info < (3, 13), "Azure's loader is only published for Python 3.13+")
+    def test_azure_can_load_every_function(self):
+        """The loader is stricter than the decorators, e.g. about parameters' type annotations"""
+        from azure_functions_runtime.bindings.meta import load_binding_registry
+        from azure_functions_runtime.functions import Registry
+        from azure_functions_runtime.loader import process_indexed_function
+
+        protos = MagicMock()  # the host's gRPC message types, of which only these values matter here
+        protos.BindingInfo.configure_mock(out=1, inout=2, undefined=0)
+        load_binding_registry()
+        metadata, _ = process_indexed_function(protos, Registry(), list(FUNCTIONS.values()), ".")
+        self.assertEqual(len(metadata), len(FUNCTIONS))
 
     def test_triggers(self):
         def trigger(name: str) -> dict:
