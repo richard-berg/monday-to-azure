@@ -82,10 +82,17 @@ def monday_sync_orchestrator(context: durable_func.DurableOrchestrationContext):
     retry_options = durable_func.RetryOptions(5000, 2)
     webhook_event = context.get_input()
     roster = yield context.call_activity_with_retry(pull_from_monday, retry_options, webhook_event)
-    gaggle_result = yield context.call_activity_with_retry(push_to_gaggle, retry_options, roster)
-    aad_result = yield context.call_activity_with_retry(push_to_aad, retry_options, roster)
 
-    return aad_result + gaggle_result
+    # A problem with one destination shouldn't stop us from updating the other
+    errors = []
+    for push in (push_to_gaggle, push_to_aad):
+        try:
+            yield context.call_activity_with_retry(push, retry_options, roster)
+        except Exception as e:
+            errors.append(str(e))
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    return []
 
 
 @app.activity_trigger(input_name="webhookEvent")

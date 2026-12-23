@@ -2,6 +2,8 @@ import asyncio
 from dataclasses import dataclass
 import logging
 import os
+from typing import Any, Coroutine
+
 import httpx
 from email_lists import (
     EMAIL_LISTS,
@@ -11,9 +13,11 @@ from email_lists import (
     pivot_by_email,
 )
 from monday_fns import MondayUser
-from asyncio_pool import AioPool
 
-MAX_CONCURRENCY = 10
+# Gaggle normally responds in about a second, but now and then a request hangs
+MAX_CONCURRENCY = 2
+TIMEOUT_SECONDS = 10
+RETRY_DELAYS_SECONDS = (1, 5)
 
 
 @dataclass(frozen=True)
@@ -32,10 +36,29 @@ def _list_url(email_list: EmailList) -> str:
     return f"https://api.gaggle.email/api/v3/group/{_list_email(email_list)}"
 
 
+async def _request(client: httpx.AsyncClient, method: str, url: str, json: object = None) -> httpx.Response:
+    """Sends a request, retrying if Gaggle is unresponsive. Safe because all of our requests are idempotent."""
+    for delay in (*RETRY_DELAYS_SECONDS, None):
+        try:
+            response = await client.request(method, url, json=json)
+            if response.status_code != 429 and response.status_code < 500:
+                break
+            problem = f"HTTP {response.status_code}"
+        except httpx.TransportError as e:
+            if delay is None:
+                raise
+            problem = repr(e)
+        if delay is None:
+            break
+        logging.warning(f"{method} {url} failed ({problem}); retrying in {delay}s")
+        await asyncio.sleep(delay)
+    response.raise_for_status()
+    return response
+
+
 async def _get_group_members(client: httpx.AsyncClient, email_list: EmailList) -> list[GroupMember]:
     url = f"{_list_url(email_list)}/members"
-    response = await client.get(url=url)
-    response.raise_for_status()
+    response = await _request(client, "GET", url)
     members = [GroupMember(email=d["email"], name=d["name"]) for d in response.json()]
     logging.info(f"Found {len(members)} members of {_list_email(email_list)}")
     return members
@@ -48,29 +71,33 @@ async def _add_group_members(
         return
     logging.info(f"Will add {members_to_add} to {_list_email(email_list)}")
     url = f"{_list_url(email_list)}/members"
-    response = await client.put(url=url, json=[m.as_dict() for m in members_to_add])
-    response.raise_for_status()
+    await _request(client, "PUT", url, json=[m.as_dict() for m in members_to_add])
 
 
 async def _update_group_member(client: httpx.AsyncClient, email_list: EmailList, member: EmailListMember):
     logging.info(f"Will update {member} in {_list_email(email_list)}")
     url = f"{_list_url(email_list)}/member/{member.email}"
-    response = await client.post(url=url, json=member.as_dict())
-    response.raise_for_status()
+    await _request(client, "POST", url, json=member.as_dict())
 
 
 async def _remove_group_member(client: httpx.AsyncClient, email_list: EmailList, member: EmailListMember):
     logging.info(f"Will remove {member.email} from {_list_email(email_list)}")
     url = f"{_list_url(email_list)}/member/{member.email}"
-    response = await client.delete(url=url)
-    response.raise_for_status()
+    try:
+        await _request(client, "DELETE", url)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code != 404:  # already gone, e.g. if we're retrying a delete that did work
+            raise
 
 
 async def sync_all_group_membership(api_key: str, roster: list[MondayUser]) -> None:
+    """Syncs as much as possible; if anything still failed after retrying, raises at the end"""
     headers = {"x-api-key": api_key}
-    async with httpx.AsyncClient(headers=headers, timeout=20) as client:
+    timeout = httpx.Timeout(TIMEOUT_SECONDS, pool=None)  # waiting our turn doesn't count
+    limits = httpx.Limits(max_connections=MAX_CONCURRENCY)
+    async with httpx.AsyncClient(headers=headers, timeout=timeout, limits=limits) as client:
 
-        async def sync_one_group(email_list: EmailList, pool: AioPool) -> None:
+        async def sync_one_group(email_list: EmailList) -> None:
             current_members = pivot_by_email(await _get_group_members(client, email_list))
             target_members = pivot_by_email(email_list.get_members(roster))
 
@@ -87,17 +114,21 @@ async def sync_all_group_membership(api_key: str, roster: list[MondayUser]) -> N
                 member for email, member in current_members.items() if email not in target_members
             ]
 
-            pool.spawn_n(_add_group_members(client, email_list, members_to_add))
+            await _gather_all(
+                _add_group_members(client, email_list, members_to_add),
+                *(_update_group_member(client, email_list, m) for m in members_to_update),
+                *(_remove_group_member(client, email_list, m) for m in members_to_remove),
+            )
 
-            for member in members_to_update:
-                pool.spawn_n(_update_group_member(client, email_list, member))
+        await _gather_all(*(sync_one_group(email_list) for email_list in EMAIL_LISTS))
 
-            for member in members_to_remove:
-                pool.spawn_n(_remove_group_member(client, email_list, member))
 
-        async with AioPool(size=MAX_CONCURRENCY) as pool:
-            for email_list in EMAIL_LISTS:
-                pool.spawn_n(sync_one_group(email_list, pool))
+async def _gather_all(*coroutines: Coroutine[Any, Any, None]) -> None:
+    """Like asyncio.gather, but lets everything finish before raising"""
+    results = await asyncio.gather(*coroutines, return_exceptions=True)
+    errors = [r for r in results if isinstance(r, BaseException)]
+    if errors:
+        raise RuntimeError(f"{len(errors)} Gaggle update(s) failed: " + "; ".join(repr(e) for e in errors)) from errors[0]
 
 
 async def main():

@@ -4,11 +4,12 @@ resulting Entra ID (AAD) & Gaggle updates.
 These are the tests to trust when upgrading Python or any dependency.
 """
 
+import asyncio
 import json
 import sys
 from typing import Any
 from unittest import skipIf
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import azure.functions as func
 from aiohttp import web
@@ -18,6 +19,7 @@ from azure.functions.meta import Datum
 from azure.functions.timer import TimerRequest
 
 import function_app
+import gaggle_fns
 from email_lists import EMAIL_LISTS, USERS_IN_EVERY_EMAIL_LIST
 from fake_cloud import Call, FakeCloudTestCase
 from monday_fns import MondayUser
@@ -385,6 +387,60 @@ class PushToGaggleTests(SyncTestCase):
     def _url(self, group: str, suffix: str) -> str:
         return f"/api/v3/group/{group}@gaggle.cantorinewyork.com/{suffix}"
 
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self._patch(patch.multiple(gaggle_fns, TIMEOUT_SECONDS=0.5, RETRY_DELAYS_SECONDS=(0, 0)))
+
+    def _misbehave(self, method: str, path: str, misbehavior: Any, times: int) -> None:
+        """Makes the first few requests go wrong, before reverting to whatever was already routed"""
+        normal = self.routes.get((method, GAGGLE + path))
+        attempts = 0
+
+        def handler(call: Call):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= times:
+                return misbehavior()
+            return normal(call) if callable(normal) else normal
+
+        self.route(method, GAGGLE + path, handler)
+
+    async def test_hung_request_is_retried(self):
+        del self.gaggle_names["altos"][ZOE.email]
+        self.route("PUT", GAGGLE + self._url("altos", "members"), None)
+
+        async def hang():
+            await asyncio.sleep(1)
+
+        self._misbehave("GET", self._url("altos", "members"), hang, times=1)
+        await self.activity("push_to_gaggle", ROSTER)
+        self.assertEqual(self.writes_to(GAGGLE), [("PUT", self._url("altos", "members"))])
+
+    async def test_persistent_failure_is_reported_after_syncing_everything_else(self):
+        self.gaggle_names["social"]["former@example.com"] = "Former Member"
+        self.route("DELETE", GAGGLE + self._url("social", "member/former@example.com"), None)
+        self._misbehave("GET", self._url("active", "members"), lambda: web.Response(status=503), times=99)
+
+        with self.assertRaisesRegex(RuntimeError, "1 Gaggle update.*503.*active@"):
+            await self.activity("push_to_gaggle", ROSTER)
+
+        self.assertEqual(self.writes_to(GAGGLE), [("DELETE", self._url("social", "member/former@example.com"))])
+        gets = [c for c in self.calls_to(GAGGLE, "GET") if "/active@" in c.url.path]
+        self.assertEqual(len(gets), 3)
+
+    async def test_bad_request_is_not_retried(self):
+        self._misbehave("GET", self._url("active", "members"), lambda: web.Response(status=401), times=99)
+        with self.assertRaisesRegex(RuntimeError, "401"):
+            await self.activity("push_to_gaggle", ROSTER)
+        self.assertEqual(len([c for c in self.calls_to(GAGGLE, "GET") if "/active@" in c.url.path]), 1)
+
+    async def test_removing_someone_already_gone_is_fine(self):
+        path = self._url("active", "member/former@example.com")
+        self.gaggle_names["active"]["former@example.com"] = "Former Member"
+        self.route("DELETE", GAGGLE + path, lambda call: web.Response(status=404))
+        await self.activity("push_to_gaggle", ROSTER)
+        self.assertEqual(self.writes_to(GAGGLE), [("DELETE", path)])
+
     async def test_no_writes_when_already_in_sync(self):
         await self.activity("push_to_gaggle", ROSTER)
         self.assertEqual(self.writes_to(GAGGLE), [])
@@ -454,6 +510,22 @@ class OrchestrationTests(SyncTestCase):
         self.assertEqual(state["output"], [])
         self.assertEqual(activities_run, ["pull_from_monday", "push_to_gaggle", "push_to_aad"])
         self.assertEqual(self.writes_to(GRAPH) + self.writes_to(GAGGLE), [])
+
+    def test_one_destination_failing_does_not_stop_the_other(self):
+        orchestrator = FUNCTIONS[ORCHESTRATOR].get_user_function().orchestrator_function
+        context = MagicMock()
+        steps = orchestrator(context)
+
+        def pushed() -> str:
+            return context.call_activity_with_retry.call_args.args[0]._function._name
+
+        next(steps)
+        steps.send(ROSTER)
+        self.assertEqual(pushed(), "push_to_gaggle")
+        steps.throw(Exception("Gaggle is down"))
+        self.assertEqual(pushed(), "push_to_aad")
+        with self.assertRaisesRegex(RuntimeError, "Gaggle is down"):
+            steps.send([])
 
     async def _run_from_json(self, name: str, payload: str) -> str:
         decoded = ActivityTriggerConverter.decode(Datum(payload, "json"), trigger_metadata=None)
