@@ -83,9 +83,18 @@ async def create_webhooks(api_key: str, board_id: int, url: str, limit: int | No
 
 
 async def delete_webhooks(api_key: str, ids: list[str]) -> None:
+    failed = []
     for id in ids:
-        await _query(api_key, "mutation ($id: ID!) { delete_webhook(id: $id) { id } }", id=id)
-        print(f"Deleted {id}")
+        data = await _query(api_key, "mutation ($id: ID!) { delete_webhook(id: $id) { id } }", id=id)
+        if data["delete_webhook"]:
+            print(f"Deleted {id}")
+        else:  # Monday doesn't call this an error
+            failed.append(id)
+    if failed:
+        raise RuntimeError(
+            f"Monday.com did not delete {', '.join(failed)}. Webhooks that weren't created by this script "
+            "may need to be removed on Monday.com itself, from the board's integrations."
+        )
 
 
 async def main() -> None:
