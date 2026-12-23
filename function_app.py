@@ -100,15 +100,16 @@ async def pull_from_monday(webhookEvent: dict) -> list[MondayUser]:
             return roster
 
 
+# NB: as of Python 3.11, Azure can't load functions with parameters like list[MondayUser]
 @app.activity_trigger(input_name="roster")
-async def push_to_aad(roster: list[MondayUser]) -> list:
+async def push_to_aad(roster: list) -> list:
     email_to_user_id = await msgraph_fns.upsert_aad_users(roster)
     await msgraph_fns.sync_all_group_membership(roster, email_to_user_id)
     return []  # Durable Function runtime requires a JSON-parsable return value
 
 
 @app.activity_trigger(input_name="roster")
-async def push_to_gaggle(roster: list[MondayUser]) -> list:
+async def push_to_gaggle(roster: list) -> list:
     async with DefaultAzureCredential() as credential:
         async with SecretClient(vault_url=AZURE_VAULT_URL, credential=credential) as secret_client:
             gaggle_api_key = await secret_client.get_secret(GAGGLE_SECRET_NAME)
