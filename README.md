@@ -10,6 +10,17 @@ Needs permissions:
 
 Set up for the managed identity via: https://powers-hell.com/2022/09/12/authenticate-to-graph-in-azure-functions-with-managed-identites/
 
+## Monday.com webhooks
+
+The app syncs every 6 hours, and also whenever Monday.com tells it that the roster was
+edited. Each season's board needs its own webhooks. After updating `DEFAULT_BOARD_ID`:
+
+    .venv/Scripts/python.exe setup_webhooks.py list
+    .venv/Scripts/python.exe setup_webhooks.py create
+
+Then use `setup_webhooks.py delete` to remove any that `list` showed, since they were copied
+from last season's board.
+
 ## Testing & upgrades
 
     .venv/Scripts/python.exe -m unittest

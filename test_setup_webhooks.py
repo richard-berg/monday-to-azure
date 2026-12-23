@@ -1,0 +1,50 @@
+import json
+
+import setup_webhooks
+from fake_cloud import Call, FakeCloudTestCase
+
+TITLES = [
+    "Name", "Email", "Voice Part", "Chorus Emails", "Social Emails", "Section Leader", "Section Coordinator", "Notes"
+]  # fmt: skip
+
+
+class SetupWebhooksTests(FakeCloudTestCase):
+    secrets = {"monday-api-key": "monday!"}
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.titles = list(TITLES)
+        self.created: list[dict] = []
+        self.route("POST", "api.monday.com/v2", self._monday)
+
+    def _monday(self, call: Call):
+        assert call.headers["authorization"] == "monday!"
+        if "create_webhook" in call.json["query"]:
+            self.created.append(call.json["variables"])
+            return {"data": {"create_webhook": {"id": str(len(self.created))}}}
+        columns = [{"id": f"id_{t}", "title": t} for t in self.titles]
+        return {"data": {"boards": [{"columns": columns}]}}
+
+    async def test_covers_everything_we_sync(self):
+        key = await setup_webhooks.get_api_key()
+        ids = await setup_webhooks.create_webhooks(key, 42, "https://example.com/hook")
+        self.assertEqual(len(ids), 9)
+        self.assertEqual({(c["board"], c["url"]) for c in self.created}, {("42", "https://example.com/hook")})
+        self.assertEqual(
+            [c["event"] for c in self.created if c["config"] is None], ["create_item", "item_deleted", "change_name"]
+        )
+        self.assertEqual(
+            {json.loads(c["config"])["columnId"] for c in self.created if c["config"]},
+            {f"id_{t}" for t in TITLES} - {"id_Name", "id_Notes"},
+        )
+
+    async def test_creates_nothing_if_a_column_was_renamed(self):
+        self.titles.remove("Voice Part")
+        with self.assertRaisesRegex(RuntimeError, "voice_part"):
+            await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook")
+        self.assertEqual(self.created, [])
+
+    async def test_errors_are_raised(self):
+        self.route("POST", "api.monday.com/v2", {"errors": [{"message": "Not authorized"}]})
+        with self.assertRaisesRegex(RuntimeError, "Not authorized"):
+            await setup_webhooks.delete_webhooks("monday!", ["1"])
