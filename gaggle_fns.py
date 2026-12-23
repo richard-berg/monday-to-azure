@@ -79,8 +79,9 @@ async def sync_all_group_membership(api_key: str, roster: list[MondayUser]) -> N
             ]
             members_to_update = [
                 member
-                for email, member in current_members.items()
-                if email in target_members and member.name != target_members[email].name
+                for email, member in target_members.items()
+                # USERS_IN_EVERY_EMAIL_LIST might not be on the roster, in which case we don't know their name
+                if member.name and email in current_members and member.name != current_members[email].name
             ]
             members_to_remove = [
                 member for email, member in current_members.items() if email not in target_members
