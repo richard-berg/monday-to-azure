@@ -1,0 +1,10 @@
+# Operator review for automation, dependency and deployment changes.
+/.github/ @richard-berg
+/AGENTS.md @richard-berg
+/.funcignore @richard-berg
+/.gitignore @richard-berg
+/requirements*.txt @richard-berg
+/mypy.ini @richard-berg
+/host.json @richard-berg
+/fake_cloud.py @richard-berg
+/setup_webhooks.py @richard-berg
