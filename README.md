@@ -24,6 +24,19 @@ integrations page on Monday.com.
 
 ## Testing & upgrades
 
+Pull requests to `main` and pushes to `main` run [Python CI](.github/workflows/ci.yml)
+on Linux with Python 3.13. The required checks are Ruff correctness and security
+rules (`lint`), mypy over all top-level modules (`typecheck`), and dependency
+consistency plus the complete unittest suite (`test`). Tests run offline with
+the Azure Functions loader installed. A skipped test fails CI.
+
+After installing `requirements-dev.txt`, run the checks from the repository root.
+
+    python -m pip check
+    python -m mypy --follow-imports=skip *.py
+    python -m pip install ruff==0.17.8
+    python -m ruff check --select E9,F63,F7,F82,B023,S102,S307,S506 .
+
     .venv/Scripts/python.exe -m unittest
 
 Dependencies are deliberately unpinned, so run the tests against the latest versions
