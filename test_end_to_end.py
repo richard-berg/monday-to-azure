@@ -28,7 +28,7 @@ from monday_fns import MondayUser
 GRAPH = "graph.microsoft.com"
 GAGGLE = "api.gaggle.email"
 EXTENSION = "com.cantorinewyork.sync"
-DEFAULT_BOARD = 18414062540
+DEFAULT_BOARD = 101
 ORCHESTRATOR = "monday_sync_orchestrator"
 
 FUNCTIONS = {f.get_function_name(): f for f in function_app.app.get_functions()}
@@ -82,6 +82,7 @@ class SyncTestCase(FakeCloudTestCase):
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
+        self._patch(patch("monday_fns.DEFAULT_BOARD_ID", DEFAULT_BOARD))
         # Six off-roster members keep the two-page directory above the sync's ten-user minimum.
         self.every_list_emails = {f"every-list-{i}@example.com" for i in range(6)}
         # Graph imports the set directly, while Gaggle uses it through email_lists.
