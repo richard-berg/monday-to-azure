@@ -1,4 +1,7 @@
 import json
+from contextlib import suppress
+
+from aiohttp import web
 
 import setup_webhooks
 from fake_cloud import Call, FakeCloudTestCase
@@ -43,6 +46,35 @@ class SetupWebhooksTests(FakeCloudTestCase):
         with self.assertRaisesRegex(RuntimeError, "voice_part"):
             await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook")
         self.assertEqual(self.created, [])
+
+    async def _assert_no_mutations_on_column_error(self, *, graphql_error: bool = False, status: int = 200) -> None:
+        column_reads: list[Call] = []
+
+        def monday(call: Call):
+            result = self._monday(call)
+            query = call.json["query"]
+            if "boards" in query and "columns" in query:
+                column_reads.append(call)
+                if graphql_error:
+                    result["errors"] = [{"message": "Column lookup failed"}]
+                return web.json_response(result, status=status)
+            return result
+
+        self.route("POST", "api.monday.com/v2", monday)
+        # The safety check applies whether creation raises or returns.
+        with suppress(Exception):
+            await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook")
+
+        self.assertTrue(column_reads, "Expected a board column query")
+        for call in self.calls_to("api.monday.com"):
+            self.assertNotRegex(call.json["query"], r"\b(mutation|create_webhook)\b")
+        self.assertEqual(self.created, [])
+
+    async def test_creates_nothing_if_column_query_has_graphql_errors(self):
+        await self._assert_no_mutations_on_column_error(graphql_error=True)
+
+    async def test_creates_nothing_if_column_query_returns_503(self):
+        await self._assert_no_mutations_on_column_error(status=503)
 
     async def test_reports_webhooks_that_were_not_deleted(self):
         def delete(call: Call):
