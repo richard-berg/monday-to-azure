@@ -428,6 +428,59 @@ class PushToGaggleTests(SyncTestCase):
         gets = [c for c in self.calls_to(GAGGLE, "GET") if "/active@" in c.url.path]
         self.assertEqual(len(gets), 3)
 
+    def _route_active_members(self, status: int, payload: object) -> None:
+        # Use only synthetic roster members for bulk additions.
+        self._patch(patch("email_lists.USERS_IN_EVERY_EMAIL_LIST", set()))
+        self.gaggle_names = {
+            name: {user.email: user.name for user in users} for name, users in EXPECTED_LISTS.items()
+        }
+        self.route(
+            "GET", GAGGLE + self._url("active", "members"), lambda call: web.json_response(payload, status=status)
+        )
+
+    async def _assert_rejected_membership(self, status: int, payload: object) -> None:
+        self._route_active_members(status, payload)
+        del self.gaggle_names["altos"][ZOE.email]
+        self.route("PUT", GAGGLE + self._url("altos", "members"), None)
+
+        with self.assertRaisesRegex(RuntimeError, "1 Gaggle update.*active"):
+            await self.activity("push_to_gaggle", ROSTER)
+
+        self.assertEqual(self.writes_to(GAGGLE), [("PUT", self._url("altos", "members"))])
+
+    async def test_rejects_partial_membership_response(self) -> None:
+        members = [
+            {"email": SAM.email, "name": "Previous Name"},
+            {"email": "former@example.com", "name": "Former Member"},
+        ]
+        await self._assert_rejected_membership(206, members)
+
+    async def test_rejects_partial_page_with_duplicate_addresses(self) -> None:
+        member = {"email": SAM.email, "name": SAM.name}
+        await self._assert_rejected_membership(206, [member, member])
+
+    async def test_rejects_empty_membership_object(self) -> None:
+        await self._assert_rejected_membership(200, {})
+
+    async def test_rejects_empty_membership_string(self) -> None:
+        await self._assert_rejected_membership(200, "")
+
+    async def test_empty_membership_array_allows_bulk_add(self) -> None:
+        members: list[dict[str, str]] = []
+        self._route_active_members(200, members)
+        path = self._url("active", "members")
+        self.route("PUT", GAGGLE + path, None)
+
+        await self.activity("push_to_gaggle", ROSTER)
+
+        self.assertEqual(self.writes_to(GAGGLE), [("PUT", path)])
+        (put,) = self.calls_to(GAGGLE, "PUT")
+        self.assertCountEqual(put.json, [{"email": u.email, "name": u.name} for u in EXPECTED_LISTS["active"]])
+
+        members.extend(put.json)
+        await self.activity("push_to_gaggle", ROSTER)
+        self.assertEqual(self.writes_to(GAGGLE), [("PUT", path)])
+
     async def test_bad_request_is_not_retried(self):
         self._misbehave("GET", self._url("active", "members"), lambda: web.Response(status=401), times=99)
         with self.assertRaisesRegex(RuntimeError, "401"):

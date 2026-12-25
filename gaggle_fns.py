@@ -59,7 +59,12 @@ async def _request(client: httpx.AsyncClient, method: str, url: str, json: objec
 async def _get_group_members(client: httpx.AsyncClient, email_list: EmailList) -> list[GroupMember]:
     url = f"{_list_url(email_list)}/members"
     response = await _request(client, "GET", url)
-    members = [GroupMember(email=d["email"], name=d["name"]) for d in response.json()]
+    if response.status_code == httpx.codes.PARTIAL_CONTENT:
+        raise ValueError(f"HTTP 206 returned partial membership for {email_list.email_prefix}")
+    payload = response.json()
+    if not isinstance(payload, list):
+        raise ValueError(f"Expected a membership array for {email_list.email_prefix}")
+    members = [GroupMember(email=d["email"], name=d["name"]) for d in payload]
     logging.info(f"Found {len(members)} members of {_list_email(email_list)}")
     return members
 
