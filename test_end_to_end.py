@@ -20,7 +20,7 @@ from azure.functions.timer import TimerRequest
 
 import function_app
 import gaggle_fns
-from email_lists import EMAIL_LISTS, USERS_IN_EVERY_EMAIL_LIST
+from email_lists import EMAIL_LISTS
 from fake_cloud import Call, FakeCloudTestCase
 from monday_fns import MondayUser
 
@@ -60,7 +60,7 @@ BEN = _user("Ben Bass", "Bass 2")
 QUIET = _user("Quinn Quiet", "Alto 1", chorus_emails="")
 ROSTER = [SAM, ZOE, TESS, BEN, QUIET]
 
-# Which roster members belong to each list, besides USERS_IN_EVERY_EMAIL_LIST
+# Roster members selected by each list's filter.
 EXPECTED_LISTS = {
     "active": [SAM, ZOE, TESS, BEN],
     "social": [SAM],
@@ -81,13 +81,19 @@ class SyncTestCase(FakeCloudTestCase):
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
+        # Six off-roster members keep the two-page directory above the sync's ten-user minimum.
+        self.every_list_emails = {f"every-list-{i}@example.com" for i in range(6)}
+        # Graph imports the set directly, while Gaggle uses it through email_lists.
+        self._patch(patch("email_lists.USERS_IN_EVERY_EMAIL_LIST", self.every_list_emails))
+        self._patch(patch("msgraph_fns.USERS_IN_EVERY_EMAIL_LIST", self.every_list_emails))
+
         self.roster = list(ROSTER)
         self.boards_queried: list[Any] = []
         self.aad_users = {u.email: _aad_user(u) for u in ROSTER}
-        for email in USERS_IN_EVERY_EMAIL_LIST | {"former@example.com"}:
+        for email in self.every_list_emails | {"former@example.com"}:
             self.aad_users[email] = {"id": _user_id(email), "mail": email, "displayName": email.split("@")[0]}
         self.group_emails = {
-            name: {u.email for u in users} | USERS_IN_EVERY_EMAIL_LIST for name, users in EXPECTED_LISTS.items()
+            name: {u.email for u in users} | self.every_list_emails for name, users in EXPECTED_LISTS.items()
         }
         names = {u.email: u.name for u in ROSTER}
         self.gaggle_names = {
@@ -248,7 +254,7 @@ class HttpFunctionTests(SyncTestCase):
         response = await self._get("get_group_members", group="altos")
         names = response.get_body().decode().split("\n")
         self.assertIn("Zoë Alto", names)
-        self.assertEqual(len(names), 1 + len(USERS_IN_EVERY_EMAIL_LIST))
+        self.assertEqual(len(names), 1 + len(self.every_list_emails))
 
     async def test_unknown_group_is_404(self):
         self.assertEqual((await self._get("get_group_members", group="kazoos")).status_code, 404)
@@ -429,8 +435,8 @@ class PushToGaggleTests(SyncTestCase):
         self.assertEqual(len(gets), 3)
 
     def _route_active_members(self, status: int, payload: object) -> None:
-        # Use only synthetic roster members for bulk additions.
-        self._patch(patch("email_lists.USERS_IN_EVERY_EMAIL_LIST", set()))
+        # These bulk additions should include only roster members.
+        self.every_list_emails.clear()
         self.gaggle_names = {
             name: {user.email: user.name for user in users} for name, users in EXPECTED_LISTS.items()
         }
@@ -528,8 +534,19 @@ class PushToGaggleTests(SyncTestCase):
         (post,) = self.calls_to(GAGGLE, "POST")
         self.assertEqual(post.json, {"email": ZOE.email, "name": "Zoë Alto"})
 
+    async def test_adds_only_synthetic_members_outside_the_roster(self) -> None:
+        self.gaggle_names["altos"] = {ZOE.email: ZOE.name}
+        path = self._url("altos", "members")
+        self.route("PUT", GAGGLE + path, None)
+
+        await self.activity("push_to_gaggle", ROSTER)
+
+        (put,) = self.calls_to(GAGGLE, "PUT")
+        self.assertTrue(all(member["email"].endswith("@example.com") for member in put.json))
+        self.assertCountEqual(put.json, [{"email": email, "name": ""} for email in self.every_list_emails])
+
     async def test_names_missing_from_roster_are_not_erased(self):
-        email = min(USERS_IN_EVERY_EMAIL_LIST)
+        email = min(self.every_list_emails)
         self.gaggle_names["altos"][email] = "Named In Gaggle"
         await self.activity("push_to_gaggle", ROSTER)
         self.assertEqual(self.writes_to(GAGGLE), [])
