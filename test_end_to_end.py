@@ -410,6 +410,16 @@ class PushToAadTests(SyncTestCase):
 
         await self.activity("push_to_aad", ROSTER + [newbie])
 
+        self.assertCountEqual(
+            self.writes_to(GRAPH),
+            [
+                ("POST", "/v1.0/invitations"),
+                ("PATCH", "/v1.0/users/id-new"),
+                ("POST", "/v1.0/users/id-new/extensions"),
+                ("POST", "/v1.0/groups/id-active/members/$ref"),
+                ("POST", "/v1.0/groups/id-altos/members/$ref"),
+            ],
+        )
         bodies = {(c.method, c.url.path): c.json for c in self.calls_to(GRAPH, "POST", "PATCH")}
         reference = {"@odata.id": f"https://{GRAPH}/v1.0/directoryObjects/id-new"}
         extension = bodies.pop(("POST", "/v1.0/users/id-new/extensions"))
