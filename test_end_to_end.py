@@ -18,6 +18,7 @@ from azure.durable_functions.models.utils import http_utils
 from azure.functions.durable_functions import ActivityTriggerConverter
 from azure.functions.meta import Datum
 from azure.functions.timer import TimerRequest
+from msgraph.generated.models.o_data_errors.o_data_error import ODataError
 
 import function_app
 import gaggle_fns
@@ -468,6 +469,39 @@ class PushToAadTests(SyncTestCase):
         self.assertEqual(patches["/v1.0/users/id-ben"]["department"], "Tenor 2")
         self.assertNotIn("displayName", patches["/v1.0/users/id-ben"])
         self.assertEqual(patches[f"/v1.0/users/id-ben/extensions/{EXTENSION}"]["social_emails"], "Yes")
+
+    def _route_social_opt_in(self, patch_response: web.Response | None) -> None:
+        self.roster[self.roster.index(BEN)] = replace(BEN, social_emails="Yes")
+        self.route("PATCH", f"{GRAPH}/v1.0/users/id-ben/extensions/{EXTENSION}", patch_response)
+        self.route("POST", f"{GRAPH}/v1.0/groups/id-social/members/$ref", None)
+
+    async def test_failed_extension_patch_prevents_membership_writes(self) -> None:
+        error = {"error": {"code": "Request_BadRequest", "message": "Invalid social preference"}}
+        self._route_social_opt_in(web.json_response(error, status=400))
+
+        with self.assertRaises(ODataError) as failure:
+            await self.activity("push_to_aad", self.roster)
+
+        self.assertEqual(failure.exception.response_status_code, 400)
+        self.assertEqual(self.writes_to(GRAPH), [("PATCH", f"/v1.0/users/id-ben/extensions/{EXTENSION}")])
+        (extension,) = self.calls_to(GRAPH, "PATCH")
+        self.assertEqual(extension.json["social_emails"], "Yes")
+
+    async def test_successful_extension_patch_adds_social_membership(self) -> None:
+        self._route_social_opt_in(None)
+
+        self.assertEqual(await self.activity("push_to_aad", self.roster), [])
+
+        self.assertEqual(
+            self.writes_to(GRAPH),
+            [
+                ("PATCH", f"/v1.0/users/id-ben/extensions/{EXTENSION}"),
+                ("POST", "/v1.0/groups/id-social/members/$ref"),
+            ],
+        )
+        extension, addition = self.calls_to(GRAPH, "PATCH", "POST")
+        self.assertEqual(extension.json["social_emails"], "Yes")
+        self.assertEqual(addition.json, {"@odata.id": f"https://{GRAPH}/v1.0/directoryObjects/id-ben"})
 
     async def test_departed_member_is_removed(self):
         self.group_emails["active"].add("former@example.com")
