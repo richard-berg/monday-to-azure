@@ -626,6 +626,34 @@ class PushToGaggleTests(SyncTestCase):
         (post,) = self.calls_to(GAGGLE, "POST")
         self.assertEqual(post.json, {"email": ZOE.email, "name": "Zoë Alto"})
 
+    def _assert_name_update_attempts(self, path: str, attempts: int) -> None:
+        self.assertEqual(self.writes_to(GAGGLE), [("POST", path)] * attempts)
+        self.assertEqual(self.writes_to(GRAPH), [])
+        posts = self.calls_to(GAGGLE, "POST")
+        self.assertEqual(posts[0].json, {"email": ZOE.email, "name": ZOE.name})
+        for retry in posts[1:]:
+            self.assertEqual(retry.body, posts[0].body)
+
+    async def test_rate_limited_name_update_succeeds_on_retry(self) -> None:
+        self.gaggle_names["altos"][ZOE.email] = "Zoë Maiden-Name"
+        path = self._url("altos", f"member/{ZOE.email}")
+        self.route("POST", GAGGLE + path, None)
+        self._misbehave("POST", path, lambda: web.Response(status=429), times=1)
+
+        self.assertEqual(await self.activity("push_to_gaggle", ROSTER), [])
+
+        self._assert_name_update_attempts(path, attempts=2)
+
+    async def test_persistent_rate_limit_fails_name_update_after_three_attempts(self) -> None:
+        self.gaggle_names["altos"][ZOE.email] = "Zoë Maiden-Name"
+        path = self._url("altos", f"member/{ZOE.email}")
+        self.route("POST", GAGGLE + path, lambda call: web.Response(status=429))
+
+        with self.assertRaisesRegex(RuntimeError, "1 Gaggle update.*429.*altos@"):
+            await self.activity("push_to_gaggle", ROSTER)
+
+        self._assert_name_update_attempts(path, attempts=3)
+
     async def test_adds_only_synthetic_members_outside_the_roster(self) -> None:
         self.gaggle_names["altos"] = {ZOE.email: ZOE.name}
         path = self._url("altos", "members")
