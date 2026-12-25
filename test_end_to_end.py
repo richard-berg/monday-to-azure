@@ -6,12 +6,15 @@ These are the tests to trust when upgrading Python or any dependency.
 
 import asyncio
 import json
+import logging
 import sys
+from dataclasses import replace
 from typing import Any
 from unittest import skipIf
 from unittest.mock import MagicMock, patch
 
 import azure.functions as func
+import httpx
 from aiohttp import web
 from azure.durable_functions.models.utils import http_utils
 from azure.functions.durable_functions import ActivityTriggerConverter
@@ -116,6 +119,27 @@ class SyncTestCase(FakeCloudTestCase):
         result = await function.get_user_function()(**{param: argument})
         encoded = ActivityTriggerConverter.encode(result, expected_type=None)
         return ActivityTriggerConverter.decode(Datum(encoded.value, "json"), trigger_metadata=None)
+
+    def _assert_safe_application_logs(self, records: list[logging.LogRecord], roster: list[MondayUser]) -> str:
+        # The HTTP libraries and the fake server also log requests on the root logger.
+        formatter = logging.Formatter()
+        logs = "\n".join(
+            formatter.format(record)
+            for record in records
+            if record.module in {"function_app", "msgraph_fns", "gaggle_fns"}
+        )
+        for user in roster:
+            self.assertNotIn(user.name, logs)
+        self.assertNotIn("@", logs)
+        self.assertNotIn("https://", logs)
+        self.assertNotIn("id-", logs)  # All synthetic user and group IDs use this prefix.
+        self.assertNotIn(EXTENSION, logs)
+        return logs
+
+    async def _sync_logs(self, activity: str, roster: list[MondayUser]) -> str:
+        with self.assertLogs(level="INFO") as captured:
+            await self.activity(activity, roster)
+        return self._assert_safe_application_logs(captured.records, roster)
 
     def writes_to(self, host: str) -> list[tuple[str, str]]:
         calls = self.calls_to(host, "POST", "PUT", "PATCH", "DELETE")
@@ -382,6 +406,41 @@ class PushToAadTests(SyncTestCase):
         await self.activity("push_to_aad", ROSTER)
         self.assertEqual(self.writes_to(GRAPH), [("DELETE", "/v1.0/groups/id-active/members/id-former/$ref")])
 
+    async def test_aad_logs_operations_without_roster_or_directory_details(self) -> None:
+        newbie = _user("New Comer", "Alto 1")
+        self.route("POST", f"{GRAPH}/v1.0/invitations", {"invitedUser": {"id": "id-new"}})
+        self.route("PATCH", f"{GRAPH}/v1.0/users/id-new", None)
+        self.route("POST", f"{GRAPH}/v1.0/users/id-new/extensions", _extension(newbie))
+        for group in ("active", "altos"):
+            self.route("POST", f"{GRAPH}/v1.0/groups/id-{group}/members/$ref", None)
+        self.aad_users[SAM.email]["extensions"][0]["social_emails"] = ""
+        self.route("PATCH", f"{GRAPH}/v1.0/users/id-sam/extensions/{EXTENSION}", None)
+        self.group_emails["active"].add("former@example.com")
+        self.route("DELETE", f"{GRAPH}/v1.0/groups/id-active/members/id-former/$ref", None)
+
+        logs = await self._sync_logs("push_to_aad", ROSTER + [newbie])
+
+        for group in EXPECTED_LISTS:
+            self.assertNotIn(group.title(), logs)
+        self.assertNotIn("former", logs)
+        self.assertIn("Created AAD guest", logs)
+        self.assertIn("Updated AAD user properties", logs)
+        self.assertIn("Added AAD user extension", logs)
+        self.assertIn("Updated AAD user extension", logs)
+        self.assertIn("Added AAD group member", logs)
+        self.assertIn("Removed AAD group member", logs)
+        self.assertIn("Found 11 members in AAD group", logs)
+
+    async def test_aad_logs_skip_reasons_without_names_or_addresses(self) -> None:
+        no_email = replace(QUIET, name="Unnamed Singer", email="")
+        self.every_list_emails.add("missing@example.com")
+
+        logs = await self._sync_logs("push_to_aad", ROSTER + [no_email])
+
+        self.assertIn("Skipping AAD user with no email address", logs)
+        self.assertIn("Skipping AAD group addition because the user was not found", logs)
+        self.assertEqual(self.writes_to(GRAPH), [])
+
     async def test_refuses_to_proceed_if_directory_looks_empty(self):
         self.aad_users = dict(list(self.aad_users.items())[:3])
         with self.assertRaisesRegex(RuntimeError, "Failed to query users"):
@@ -410,6 +469,47 @@ class PushToGaggleTests(SyncTestCase):
             return normal(call) if callable(normal) else normal
 
         self.route(method, GAGGLE + path, handler)
+
+    async def test_gaggle_logs_counts_operations_and_retries_without_member_details(self) -> None:
+        del self.gaggle_names["active"][SAM.email]
+        del self.gaggle_names["active"][TESS.email]
+        self.gaggle_names["active"][BEN.email] = "Previous Name"
+        self.gaggle_names["active"]["former@example.com"] = "Former Member"
+        add = self._url("active", "members")
+        update = self._url("active", f"member/{BEN.email}")
+        remove = self._url("active", "member/former@example.com")
+        self.route("PUT", GAGGLE + add, None)
+        self.route("POST", GAGGLE + update, None)
+        self.route("DELETE", GAGGLE + remove, None)
+        self._misbehave("POST", update, lambda: web.Response(status=429), times=1)
+
+        logs = await self._sync_logs("push_to_gaggle", ROSTER)
+
+        self.assertNotIn("Previous Name", logs)
+        self.assertNotIn("Former Member", logs)
+        self.assertIn("Found 9 members in Gaggle group", logs)
+        self.assertIn("Adding members to Gaggle group (count=2)", logs)
+        self.assertIn("Updating Gaggle group member", logs)
+        self.assertIn("Removing Gaggle group member", logs)
+        self.assertIn("Gaggle POST failed (HTTP 429), retrying in 0s", logs)
+        self.assertEqual(
+            self.writes_to(GAGGLE),
+            [("DELETE", remove), ("POST", update), ("POST", update), ("PUT", add)],
+        )
+
+    async def test_transport_retry_logs_exclude_exception_text(self) -> None:
+        def timeout(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout(f"Timeout for {BEN.name} at {request.url}")
+
+        path = self._url("active", f"member/{BEN.email}")
+        url = f"https://{GAGGLE}{path}"
+        async with httpx.AsyncClient(transport=httpx.MockTransport(timeout)) as client:
+            with self.assertLogs(level="INFO") as captured, self.assertRaises(httpx.ReadTimeout):
+                await gaggle_fns._request(client, "DELETE", url)
+
+        logs = self._assert_safe_application_logs(captured.records, [BEN])
+        retry = "Gaggle DELETE failed (ReadTimeout), retrying in 0s"
+        self.assertEqual(logs.count(retry), len(gaggle_fns.RETRY_DELAYS_SECONDS))
 
     async def test_hung_request_is_retried(self):
         del self.gaggle_names["altos"][ZOE.email]

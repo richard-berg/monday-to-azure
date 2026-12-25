@@ -100,7 +100,7 @@ async def upsert_aad_users(roster: list[MondayUser]) -> dict[str, str]:
 
         async def upsert_aad_user(roster_user: User) -> None:
             if not roster_user.mail:
-                logging.warn(f"'{roster_user.display_name}' has no email address -- skipping!")
+                logging.warning("Skipping AAD user with no email address")
                 return
             try:
                 aad_user = email_to_aad_user[roster_user.mail]
@@ -138,16 +138,16 @@ def _monday_user_to_msgraph_user(monday_user: MondayUser) -> User:
 
 async def _create_AAD_guest(client: GraphServiceClient, mail: str, display_name: str) -> str:
     """Create a guest user in AAD with the given email & display name. Returns the AAD directory ID of the new User."""
-    logging.info(f"Will add {mail} as AAD guest")
+    logging.info("Creating AAD guest")
     request_body = Invitation()
     request_body.invited_user_email_address = mail
     request_body.invited_user_display_name = display_name
     request_body.invite_redirect_url = SERVICE_URL
     request_body.send_invitation_message = False
     result = await client.invitations.post(body=request_body)
-    logging.info(f"Added {mail} as AAD guest with ID {result.invited_user.id}")
-
-    return result.invited_user.id
+    user_id = result.invited_user.id
+    logging.info("Created AAD guest")
+    return user_id
 
 
 async def _update_AAD_user_if_necessary(
@@ -169,11 +169,11 @@ async def _update_AAD_user_properties(client: GraphServiceClient, aad_user: User
             need_update = True
 
     if need_update:
-        logging.info(f"Will update properties on {aad_user.mail}")
+        logging.info("Updating AAD user properties")
         await client.users.by_user_id(aad_user.id).patch(body=request_body)
-        logging.info(f"Updated properties on {aad_user.mail}")
+        logging.info("Updated AAD user properties")
     else:
-        logging.info(f"Properties of {aad_user.mail} are already in sync")
+        logging.info("AAD user properties already in sync")
 
 
 async def _update_AAD_user_extensions(client: GraphServiceClient, aad_user: User, roster_user: User) -> None:
@@ -182,18 +182,18 @@ async def _update_AAD_user_extensions(client: GraphServiceClient, aad_user: User
         try:
             aad_extension = aad_extensions_by_id[extension.id]
             if extension.additional_data == aad_extension.additional_data:
-                logging.info(f"Extended properties of {aad_user.mail}/{extension.id} are already in sync")
+                logging.info("AAD user extension already in sync")
             else:
-                logging.info(f"Will update extended properties on {aad_user.mail}/{extension.id}")
+                logging.info("Updating AAD user extension")
                 await client.users.by_user_id(aad_user.id).extensions.by_extension_id(extension.id).patch(
                     extension
                 )
 
-                logging.info(f"Updated extended properties on {aad_user.mail}/{extension.id}")
+                logging.info("Updated AAD user extension")
         except KeyError:
-            logging.info(f"Will add extended properties to {aad_user.mail}/{extension.id}")
+            logging.info("Adding AAD user extension")
             await client.users.by_user_id(aad_user.id).extensions.post(extension)
-            logging.info(f"Added extended properties to {aad_user.mail}/{extension.id}")
+            logging.info("Added AAD user extension")
 
 
 async def sync_all_group_membership(roster: list[MondayUser], email_to_user_id: dict[str, str] = {}) -> None:
@@ -209,20 +209,20 @@ async def sync_all_group_membership(roster: list[MondayUser], email_to_user_id: 
             try:
                 user_id = email_to_user_id[email]
             except KeyError:
-                logging.warn(f"Cannot add '{email}' to {group.display_name} because it's not in AAD!")
+                logging.warning("Skipping AAD group addition because the user was not found")
                 return
 
-            logging.info(f"Will add {email} to {group.display_name}")
+            logging.info("Adding AAD group member")
             request_body = ReferenceCreate()
             request_body.odata_id = f"https://graph.microsoft.com/v1.0/directoryObjects/{user_id}"
             await client.groups.by_group_id(group.id).members.ref.post(body=request_body)
-            logging.info(f"Added {email} to {group.display_name}")
+            logging.info("Added AAD group member")
 
         async def remove_group_member(group: Group, email: str) -> None:
-            logging.info(f"Will remove {email} from {group.display_name}")
+            logging.info("Removing AAD group member")
             user_id = email_to_user_id[email]
             await client.groups.by_group_id(group.id).members.by_directory_object_id(user_id).ref.delete()
-            logging.info(f"Removed {email} from {group.display_name}")
+            logging.info("Removed AAD group member")
 
         async def sync_one_group_membership(email_list: EmailList, pool: AioPool) -> None:
             aad_group = email_prefix_to_aad_group[email_list.email_prefix]
@@ -262,7 +262,7 @@ async def _get_aad_groups(client: GraphServiceClient) -> list[Group]:
 async def _get_aad_group_members(client: GraphServiceClient, group: Group) -> list[User]:
     members = await client.groups.by_group_id(group.id).members.get()
     if members and hasattr(members, "value"):
-        logging.info(f"Found {len(members.value)} members of {group.mail}")
+        logging.info("Found %d members in AAD group", len(members.value))
         return members.value
     else:
         raise RuntimeError(f"Failed to query {group.mail} membership from AAD")
