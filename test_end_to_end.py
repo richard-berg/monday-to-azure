@@ -7,6 +7,7 @@ These are the tests to trust when upgrading Python or any dependency.
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from typing import Any
 from unittest import skipIf
 from unittest.mock import MagicMock, patch
@@ -116,6 +117,39 @@ class SyncTestCase(FakeCloudTestCase):
         result = await function.get_user_function()(**{param: argument})
         encoded = ActivityTriggerConverter.encode(result, expected_type=None)
         return ActivityTriggerConverter.decode(Datum(encoded.value, "json"), trigger_metadata=None)
+
+    async def _run_sync(self, event: dict) -> None:
+        """Replays the orchestrator as the Durable Functions host would, running each activity it asks for"""
+        orchestrate = FUNCTIONS[ORCHESTRATOR].get_user_function()
+        payload = json.dumps(event)
+        history = [_event(12), _event(0, Name=ORCHESTRATOR, Input=payload, Version=None)]
+        activities_run: list[str] = []
+
+        for _ in range(10):
+            state = json.loads(orchestrate(func.OrchestrationContext(_orchestration_context(history, payload))))
+            self.assertIsNone(state.get("error"))
+            if state["isDone"]:
+                break
+            # Activities with a retry policy come wrapped in a compound action
+            (action,) = state["actions"][0][-1]["compoundActions"]
+            name, task_id = action["functionName"], len(activities_run)
+            activities_run.append(name)
+            result = await self._run_from_json(name, action["input"])
+            history += [
+                _event(4, task_id, Name=name),
+                _event(13),
+                _event(12),
+                _event(5, TaskScheduledId=task_id, Result=result),
+            ]
+
+        self.assertTrue(state["isDone"])
+        self.assertEqual(state["output"], [])
+        self.assertEqual(activities_run, ["pull_from_monday", "push_to_gaggle", "push_to_aad"])
+
+    async def _run_from_json(self, name: str, payload: str) -> str:
+        decoded = ActivityTriggerConverter.decode(Datum(payload, "json"), trigger_metadata=None)
+        result = await self.activity(name, decoded)
+        return ActivityTriggerConverter.encode(result, expected_type=None).value
 
     def writes_to(self, host: str) -> list[tuple[str, str]]:
         calls = self.calls_to(host, "POST", "PUT", "PATCH", "DELETE")
@@ -295,6 +329,54 @@ class StartOrchestrationTests(SyncTestCase):
         payload = json.loads(response.get_body())
         self.assertEqual(payload["challenge"], "echo me")
         self.assertEqual(payload["id"], "abc123")
+
+    async def test_repeated_webhook_updates_names_only_once(self) -> None:
+        renamed = replace(ZOE, name="Zoë Singer")
+        self.roster[self.roster.index(ZOE)] = renamed
+        graph_path = f"/v1.0/users/{_user_id(renamed.email)}"
+        groups_by_path = {
+            f"/api/v3/group/{group}@gaggle.cantorinewyork.com/member/{renamed.email}": group
+            for group in ("active", "altos")
+        }
+        self.route("PATCH", GRAPH + graph_path, None)
+        for path in groups_by_path:
+            self.route("POST", GAGGLE + path, None)
+
+        event = {"boardId": 42}
+        body = json.dumps({"challenge": "echo me", "event": event}).encode()
+
+        async def deliver(attempt: int) -> None:
+            req = func.HttpRequest("POST", "https://monday-sync.test/api/monday-webhook", body=body)
+            response = await FUNCTIONS["monday_webhook"].get_user_function()(req=req, client=DURABLE_CLIENT)
+            self.assertEqual(response.status_code, 202)
+            payload = json.loads(response.get_body())
+            self.assertEqual(payload["challenge"], "echo me")
+            self.assertEqual(payload["id"], "abc123")
+            inputs = self._started_with()
+            self.assertEqual(inputs, [event] * attempt)
+
+            before = len(self.calls)
+            await self._run_sync(inputs[-1])
+            self.assertEqual(self.boards_queried, [event["boardId"]] * attempt)
+            reads = {c.url.host for c in self.calls[before:] if c.method == "GET"}
+            self.assertIn(GRAPH, reads)
+            self.assertIn(GAGGLE, reads)
+            self.assertEqual(self.writes_to(GRAPH), [("PATCH", graph_path)])
+            self.assertCountEqual(self.writes_to(GAGGLE), [("POST", path) for path in groups_by_path])
+
+        await deliver(1)
+
+        # Make the successful writes visible to the next sync using the actual request bodies.
+        (user_patch,) = self.calls_to(GRAPH, "PATCH")
+        fields = {k: v for k, v in user_patch.json.items() if k != "@odata.type"}
+        self.assertEqual(fields, {"displayName": renamed.name})
+        self.aad_users[renamed.email].update(fields)
+        for post in self.calls_to(GAGGLE, "POST"):
+            member = post.json
+            self.assertEqual(member, {"email": renamed.email, "name": renamed.name})
+            self.gaggle_names[groups_by_path[post.url.path]][member["email"]] = member["name"]
+
+        await deliver(2)
 
     async def test_webhook_tolerates_garbage(self):
         req = func.HttpRequest("POST", "https://monday-sync.test/api/monday-webhook", body=b"not json")
@@ -554,31 +636,7 @@ class PushToGaggleTests(SyncTestCase):
 
 class OrchestrationTests(SyncTestCase):
     async def test_full_sync(self):
-        """Replays the orchestrator as the Durable Functions host would, running each activity it asks for"""
-        orchestrate = FUNCTIONS[ORCHESTRATOR].get_user_function()
-        history = [_event(12), _event(0, Name=ORCHESTRATOR, Input="{}", Version=None)]
-        activities_run: list[str] = []
-
-        for _ in range(10):
-            state = json.loads(orchestrate(func.OrchestrationContext(_orchestration_context(history))))
-            self.assertIsNone(state.get("error"))
-            if state["isDone"]:
-                break
-            # Activities with a retry policy come wrapped in a compound action
-            (action,) = state["actions"][0][-1]["compoundActions"]
-            name, task_id = action["functionName"], len(activities_run)
-            activities_run.append(name)
-            result = await self._run_from_json(name, action["input"])
-            history += [
-                _event(4, task_id, Name=name),
-                _event(13),
-                _event(12),
-                _event(5, TaskScheduledId=task_id, Result=result),
-            ]
-
-        self.assertTrue(state["isDone"])
-        self.assertEqual(state["output"], [])
-        self.assertEqual(activities_run, ["pull_from_monday", "push_to_gaggle", "push_to_aad"])
+        await self._run_sync({})
         self.assertEqual(self.writes_to(GRAPH) + self.writes_to(GAGGLE), [])
 
     def test_one_destination_failing_does_not_stop_the_other(self):
@@ -597,22 +655,17 @@ class OrchestrationTests(SyncTestCase):
         with self.assertRaisesRegex(RuntimeError, "Gaggle is down"):
             steps.send([])
 
-    async def _run_from_json(self, name: str, payload: str) -> str:
-        decoded = ActivityTriggerConverter.decode(Datum(payload, "json"), trigger_metadata=None)
-        result = await self.activity(name, decoded)
-        return ActivityTriggerConverter.encode(result, expected_type=None).value
-
 
 def _event(event_type: int, event_id: int = -1, **fields: Any) -> dict:
     timestamp = "2026-10-09T02:00:00.0000000Z"
     return {"EventType": event_type, "EventId": event_id, "IsPlayed": False, "Timestamp": timestamp, **fields}
 
 
-def _orchestration_context(history: list[dict]) -> str:
+def _orchestration_context(history: list[dict], payload: str) -> str:
     return json.dumps(
         {
             "history": history,
-            "input": "{}",
+            "input": payload,
             "instanceId": "abc123",
             "isReplaying": False,
             "parentInstanceId": None,
