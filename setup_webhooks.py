@@ -64,7 +64,15 @@ async def create_webhooks(api_key: str, board_id: int, url: str, limit: int | No
     _validate_limit(limit)
     query = "query ($boards: [ID!]) { boards(ids: $boards) { columns { id title } } }"
     columns = (await _query(api_key, query, boards=[str(board_id)]))["boards"][0]["columns"]
-    column_ids = {parameterize(c["title"], "_"): c["id"] for c in columns}
+    column_ids: dict[str, str] = {}
+    for column in columns:
+        field = parameterize(column["title"], "_")
+        if field not in SYNCED_COLUMNS:
+            continue
+        if field in column_ids and column_ids[field] != column["id"]:
+            raise RuntimeError(f"Board {board_id} has ambiguous columns for {field}")
+        column_ids[field] = column["id"]
+
     missing = SYNCED_COLUMNS - set(column_ids)
     if missing:
         raise RuntimeError(f"Board {board_id} lacks columns: {sorted(missing)}")

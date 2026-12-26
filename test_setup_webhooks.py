@@ -80,6 +80,28 @@ class SetupWebhooksTests(FakeCloudTestCase):
             await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook")
         self.assertEqual(self.created, [])
 
+    async def test_creates_nothing_for_ambiguous_synced_columns(self):
+        for titles in (["Voice_Part", *TITLES], [*TITLES, "Voice_Part"]):
+            with self.subTest(titles=titles):
+                self.titles = titles
+                with self.assertRaisesRegex(RuntimeError, "ambiguous.*voice_part"):
+                    await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook")
+                self.assertEqual(self.created, [])
+                for call in self.calls_to("api.monday.com"):
+                    self.assertNotRegex(call.json["query"], r"\b(mutation|create_webhook)\b")
+
+    async def test_unrelated_duplicates_and_repeated_column_ids_leave_creation_unchanged(self):
+        await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook")
+        expected = self.created.copy()
+        self.assertEqual(len(expected), 9)
+
+        for extra_title in ("NOTES", "Voice Part"):
+            with self.subTest(extra_title=extra_title):
+                self.titles = [*TITLES, extra_title]
+                self.created.clear()
+                await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook")
+                self.assertEqual(self.created, expected)
+
     async def _assert_no_mutations_on_column_error(self, *, graphql_error: bool = False, status: int = 200) -> None:
         column_reads: list[Call] = []
 
