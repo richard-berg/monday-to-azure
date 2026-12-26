@@ -345,6 +345,27 @@ class PushToAadTests(SyncTestCase):
             },
         )
 
+    async def test_duplicate_new_singer_is_invited_and_added_to_groups_once(self):
+        newbie = _user("New Comer", "Alto 1")
+        self.route("POST", f"{GRAPH}/v1.0/invitations", {"invitedUser": {"id": "id-new"}})
+        self.route("PATCH", f"{GRAPH}/v1.0/users/id-new", None)
+        self.route("POST", f"{GRAPH}/v1.0/users/id-new/extensions", _extension(newbie))
+        for group in ("active", "altos"):
+            self.route("POST", f"{GRAPH}/v1.0/groups/id-{group}/members/$ref", None)
+
+        await self.activity("push_to_aad", ROSTER + [newbie, newbie])
+
+        self.assertEqual(
+            self.writes_to(GRAPH),
+            [
+                ("PATCH", "/v1.0/users/id-new"),
+                ("POST", "/v1.0/groups/id-active/members/$ref"),
+                ("POST", "/v1.0/groups/id-altos/members/$ref"),
+                ("POST", "/v1.0/invitations"),
+                ("POST", "/v1.0/users/id-new/extensions"),
+            ],
+        )
+
     async def test_changed_singer_is_patched_and_moved(self):
         moved = _user("Ben Bass", "Tenor 2", social_emails="Yes")
         self.route("PATCH", f"{GRAPH}/v1.0/users/id-ben", None)
