@@ -20,6 +20,7 @@ from azure.durable_functions.models.utils import http_utils
 from azure.functions.durable_functions import ActivityTriggerConverter
 from azure.functions.meta import Datum
 from azure.functions.timer import TimerRequest
+from msgraph.generated.models.o_data_errors.o_data_error import ODataError
 
 import function_app
 import gaggle_fns
@@ -30,7 +31,7 @@ from monday_fns import MondayUser
 GRAPH = "graph.microsoft.com"
 GAGGLE = "api.gaggle.email"
 EXTENSION = "com.cantorinewyork.sync"
-DEFAULT_BOARD = 18414062540
+DEFAULT_BOARD = 101
 ORCHESTRATOR = "monday_sync_orchestrator"
 
 FUNCTIONS = {f.get_function_name(): f for f in function_app.app.get_functions()}
@@ -84,6 +85,7 @@ class SyncTestCase(FakeCloudTestCase):
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
+        self._patch(patch("monday_fns.DEFAULT_BOARD_ID", DEFAULT_BOARD))
         # Six off-roster members keep the two-page directory above the sync's ten-user minimum.
         self.every_list_emails = {f"every-list-{i}@example.com" for i in range(6)}
         # Graph imports the set directly, while Gaggle uses it through email_lists.
@@ -140,6 +142,39 @@ class SyncTestCase(FakeCloudTestCase):
         with self.assertLogs(level="INFO") as captured:
             await self.activity(activity, roster)
         return self._assert_safe_application_logs(captured.records, roster)
+
+    async def _run_sync(self, event: dict) -> None:
+        """Replays the orchestrator as the Durable Functions host would, running each activity it asks for"""
+        orchestrate = FUNCTIONS[ORCHESTRATOR].get_user_function()
+        payload = json.dumps(event)
+        history = [_event(12), _event(0, Name=ORCHESTRATOR, Input=payload, Version=None)]
+        activities_run: list[str] = []
+
+        for _ in range(10):
+            state = json.loads(orchestrate(func.OrchestrationContext(_orchestration_context(history, payload))))
+            self.assertIsNone(state.get("error"))
+            if state["isDone"]:
+                break
+            # Activities with a retry policy come wrapped in a compound action
+            (action,) = state["actions"][0][-1]["compoundActions"]
+            name, task_id = action["functionName"], len(activities_run)
+            activities_run.append(name)
+            result = await self._run_from_json(name, action["input"])
+            history += [
+                _event(4, task_id, Name=name),
+                _event(13),
+                _event(12),
+                _event(5, TaskScheduledId=task_id, Result=result),
+            ]
+
+        self.assertTrue(state["isDone"])
+        self.assertEqual(state["output"], [])
+        self.assertEqual(activities_run, ["pull_from_monday", "push_to_gaggle", "push_to_aad"])
+
+    async def _run_from_json(self, name: str, payload: str) -> str:
+        decoded = ActivityTriggerConverter.decode(Datum(payload, "json"), trigger_metadata=None)
+        result = await self.activity(name, decoded)
+        return ActivityTriggerConverter.encode(result, expected_type=None).value
 
     def writes_to(self, host: str) -> list[tuple[str, str]]:
         calls = self.calls_to(host, "POST", "PUT", "PATCH", "DELETE")
@@ -320,6 +355,54 @@ class StartOrchestrationTests(SyncTestCase):
         self.assertEqual(payload["challenge"], "echo me")
         self.assertEqual(payload["id"], "abc123")
 
+    async def test_repeated_webhook_updates_names_only_once(self) -> None:
+        renamed = replace(ZOE, name="Zoë Singer")
+        self.roster[self.roster.index(ZOE)] = renamed
+        graph_path = f"/v1.0/users/{_user_id(renamed.email)}"
+        groups_by_path = {
+            f"/api/v3/group/{group}@gaggle.cantorinewyork.com/member/{renamed.email}": group
+            for group in ("active", "altos")
+        }
+        self.route("PATCH", GRAPH + graph_path, None)
+        for path in groups_by_path:
+            self.route("POST", GAGGLE + path, None)
+
+        event = {"boardId": 42}
+        body = json.dumps({"challenge": "echo me", "event": event}).encode()
+
+        async def deliver(attempt: int) -> None:
+            req = func.HttpRequest("POST", "https://monday-sync.test/api/monday-webhook", body=body)
+            response = await FUNCTIONS["monday_webhook"].get_user_function()(req=req, client=DURABLE_CLIENT)
+            self.assertEqual(response.status_code, 202)
+            payload = json.loads(response.get_body())
+            self.assertEqual(payload["challenge"], "echo me")
+            self.assertEqual(payload["id"], "abc123")
+            inputs = self._started_with()
+            self.assertEqual(inputs, [event] * attempt)
+
+            before = len(self.calls)
+            await self._run_sync(inputs[-1])
+            self.assertEqual(self.boards_queried, [event["boardId"]] * attempt)
+            reads = {c.url.host for c in self.calls[before:] if c.method == "GET"}
+            self.assertIn(GRAPH, reads)
+            self.assertIn(GAGGLE, reads)
+            self.assertEqual(self.writes_to(GRAPH), [("PATCH", graph_path)])
+            self.assertCountEqual(self.writes_to(GAGGLE), [("POST", path) for path in groups_by_path])
+
+        await deliver(1)
+
+        # Make the successful writes visible to the next sync using the actual request bodies.
+        (user_patch,) = self.calls_to(GRAPH, "PATCH")
+        fields = {k: v for k, v in user_patch.json.items() if k != "@odata.type"}
+        self.assertEqual(fields, {"displayName": renamed.name})
+        self.aad_users[renamed.email].update(fields)
+        for post in self.calls_to(GAGGLE, "POST"):
+            member = post.json
+            self.assertEqual(member, {"email": renamed.email, "name": renamed.name})
+            self.gaggle_names[groups_by_path[post.url.path]][member["email"]] = member["name"]
+
+        await deliver(2)
+
     async def test_webhook_tolerates_garbage(self):
         req = func.HttpRequest("POST", "https://monday-sync.test/api/monday-webhook", body=b"not json")
         response = await FUNCTIONS["monday_webhook"].get_user_function()(req=req, client=DURABLE_CLIENT)
@@ -352,6 +435,16 @@ class PushToAadTests(SyncTestCase):
 
         await self.activity("push_to_aad", ROSTER + [newbie])
 
+        self.assertCountEqual(
+            self.writes_to(GRAPH),
+            [
+                ("POST", "/v1.0/invitations"),
+                ("PATCH", "/v1.0/users/id-new"),
+                ("POST", "/v1.0/users/id-new/extensions"),
+                ("POST", "/v1.0/groups/id-active/members/$ref"),
+                ("POST", "/v1.0/groups/id-altos/members/$ref"),
+            ],
+        )
         bodies = {(c.method, c.url.path): c.json for c in self.calls_to(GRAPH, "POST", "PATCH")}
         reference = {"@odata.id": f"https://{GRAPH}/v1.0/directoryObjects/id-new"}
         extension = bodies.pop(("POST", "/v1.0/users/id-new/extensions"))
@@ -399,6 +492,39 @@ class PushToAadTests(SyncTestCase):
         self.assertEqual(patches["/v1.0/users/id-ben"]["department"], "Tenor 2")
         self.assertNotIn("displayName", patches["/v1.0/users/id-ben"])
         self.assertEqual(patches[f"/v1.0/users/id-ben/extensions/{EXTENSION}"]["social_emails"], "Yes")
+
+    def _route_social_opt_in(self, patch_response: web.Response | None) -> None:
+        self.roster[self.roster.index(BEN)] = replace(BEN, social_emails="Yes")
+        self.route("PATCH", f"{GRAPH}/v1.0/users/id-ben/extensions/{EXTENSION}", patch_response)
+        self.route("POST", f"{GRAPH}/v1.0/groups/id-social/members/$ref", None)
+
+    async def test_failed_extension_patch_prevents_membership_writes(self) -> None:
+        error = {"error": {"code": "Request_BadRequest", "message": "Invalid social preference"}}
+        self._route_social_opt_in(web.json_response(error, status=400))
+
+        with self.assertRaises(ODataError) as failure:
+            await self.activity("push_to_aad", self.roster)
+
+        self.assertEqual(failure.exception.response_status_code, 400)
+        self.assertEqual(self.writes_to(GRAPH), [("PATCH", f"/v1.0/users/id-ben/extensions/{EXTENSION}")])
+        (extension,) = self.calls_to(GRAPH, "PATCH")
+        self.assertEqual(extension.json["social_emails"], "Yes")
+
+    async def test_successful_extension_patch_adds_social_membership(self) -> None:
+        self._route_social_opt_in(None)
+
+        self.assertEqual(await self.activity("push_to_aad", self.roster), [])
+
+        self.assertEqual(
+            self.writes_to(GRAPH),
+            [
+                ("PATCH", f"/v1.0/users/id-ben/extensions/{EXTENSION}"),
+                ("POST", "/v1.0/groups/id-social/members/$ref"),
+            ],
+        )
+        extension, addition = self.calls_to(GRAPH, "PATCH", "POST")
+        self.assertEqual(extension.json["social_emails"], "Yes")
+        self.assertEqual(addition.json, {"@odata.id": f"https://{GRAPH}/v1.0/directoryObjects/id-ben"})
 
     async def test_departed_member_is_removed(self):
         self.group_emails["active"].add("former@example.com")
@@ -634,6 +760,34 @@ class PushToGaggleTests(SyncTestCase):
         (post,) = self.calls_to(GAGGLE, "POST")
         self.assertEqual(post.json, {"email": ZOE.email, "name": "Zoë Alto"})
 
+    def _assert_name_update_attempts(self, path: str, attempts: int) -> None:
+        self.assertEqual(self.writes_to(GAGGLE), [("POST", path)] * attempts)
+        self.assertEqual(self.writes_to(GRAPH), [])
+        posts = self.calls_to(GAGGLE, "POST")
+        self.assertEqual(posts[0].json, {"email": ZOE.email, "name": ZOE.name})
+        for retry in posts[1:]:
+            self.assertEqual(retry.body, posts[0].body)
+
+    async def test_rate_limited_name_update_succeeds_on_retry(self) -> None:
+        self.gaggle_names["altos"][ZOE.email] = "Zoë Maiden-Name"
+        path = self._url("altos", f"member/{ZOE.email}")
+        self.route("POST", GAGGLE + path, None)
+        self._misbehave("POST", path, lambda: web.Response(status=429), times=1)
+
+        self.assertEqual(await self.activity("push_to_gaggle", ROSTER), [])
+
+        self._assert_name_update_attempts(path, attempts=2)
+
+    async def test_persistent_rate_limit_fails_name_update_after_three_attempts(self) -> None:
+        self.gaggle_names["altos"][ZOE.email] = "Zoë Maiden-Name"
+        path = self._url("altos", f"member/{ZOE.email}")
+        self.route("POST", GAGGLE + path, lambda call: web.Response(status=429))
+
+        with self.assertRaisesRegex(RuntimeError, "1 Gaggle update.*429.*altos@"):
+            await self.activity("push_to_gaggle", ROSTER)
+
+        self._assert_name_update_attempts(path, attempts=3)
+
     async def test_adds_only_synthetic_members_outside_the_roster(self) -> None:
         self.gaggle_names["altos"] = {ZOE.email: ZOE.name}
         path = self._url("altos", "members")
@@ -654,32 +808,30 @@ class PushToGaggleTests(SyncTestCase):
 
 class OrchestrationTests(SyncTestCase):
     async def test_full_sync(self):
-        """Replays the orchestrator as the Durable Functions host would, running each activity it asks for"""
-        orchestrate = FUNCTIONS[ORCHESTRATOR].get_user_function()
-        history = [_event(12), _event(0, Name=ORCHESTRATOR, Input="{}", Version=None)]
-        activities_run: list[str] = []
-
-        for _ in range(10):
-            state = json.loads(orchestrate(func.OrchestrationContext(_orchestration_context(history))))
-            self.assertIsNone(state.get("error"))
-            if state["isDone"]:
-                break
-            # Activities with a retry policy come wrapped in a compound action
-            (action,) = state["actions"][0][-1]["compoundActions"]
-            name, task_id = action["functionName"], len(activities_run)
-            activities_run.append(name)
-            result = await self._run_from_json(name, action["input"])
-            history += [
-                _event(4, task_id, Name=name),
-                _event(13),
-                _event(12),
-                _event(5, TaskScheduledId=task_id, Result=result),
-            ]
-
-        self.assertTrue(state["isDone"])
-        self.assertEqual(state["output"], [])
-        self.assertEqual(activities_run, ["pull_from_monday", "push_to_gaggle", "push_to_aad"])
+        await self._run_sync({})
         self.assertEqual(self.writes_to(GRAPH) + self.writes_to(GAGGLE), [])
+
+    async def test_full_sync_social_opt_out_removes_only_social_memberships(self) -> None:
+        opted_out = replace(SAM, social_emails="")
+        self.roster[self.roster.index(SAM)] = opted_out
+        user_id = _user_id(SAM.email)
+        extension_path = f"/v1.0/users/{user_id}/extensions/{EXTENSION}"
+        graph_member = f"/v1.0/groups/id-social/members/{user_id}/$ref"
+        gaggle_member = f"/api/v3/group/social@gaggle.cantorinewyork.com/member/{SAM.email}"
+        self.route("PATCH", GRAPH + extension_path, None)
+        self.route("DELETE", GRAPH + graph_member, None)
+        self.route("DELETE", GAGGLE + gaggle_member, None)
+
+        await self._run_sync({})
+
+        self.assertEqual(self.writes_to(GRAPH), [("DELETE", graph_member), ("PATCH", extension_path)])
+        self.assertEqual(self.writes_to(GAGGLE), [("DELETE", gaggle_member)])
+
+        (extension,) = self.calls_to(GRAPH, "PATCH")
+        body = extension.json
+        optional_metadata = {"id": EXTENSION, "@odata.type": "#microsoft.graph.openTypeExtension"}
+        expected = _extension(opted_out) | {k: v for k, v in optional_metadata.items() if k in body}
+        self.assertEqual(body, expected)
 
     def test_one_destination_failing_does_not_stop_the_other(self):
         orchestrator = FUNCTIONS[ORCHESTRATOR].get_user_function().orchestrator_function
@@ -697,22 +849,17 @@ class OrchestrationTests(SyncTestCase):
         with self.assertRaisesRegex(RuntimeError, "Gaggle is down"):
             steps.send([])
 
-    async def _run_from_json(self, name: str, payload: str) -> str:
-        decoded = ActivityTriggerConverter.decode(Datum(payload, "json"), trigger_metadata=None)
-        result = await self.activity(name, decoded)
-        return ActivityTriggerConverter.encode(result, expected_type=None).value
-
 
 def _event(event_type: int, event_id: int = -1, **fields: Any) -> dict:
     timestamp = "2026-10-09T02:00:00.0000000Z"
     return {"EventType": event_type, "EventId": event_id, "IsPlayed": False, "Timestamp": timestamp, **fields}
 
 
-def _orchestration_context(history: list[dict]) -> str:
+def _orchestration_context(history: list[dict], payload: str) -> str:
     return json.dumps(
         {
             "history": history,
-            "input": "{}",
+            "input": payload,
             "instanceId": "abc123",
             "isReplaying": False,
             "parentInstanceId": None,
