@@ -93,7 +93,8 @@ async def upsert_aad_users(roster: list[MondayUser]) -> dict[str, str]:
     Returns a map from email address -> AAD directory ID
     """
     async with _create_client() as client:
-        roster_users = [_monday_user_to_msgraph_user(u) for u in roster]
+        # Keep the first occurrence of each exact record, including distinct records that share an email.
+        roster_users = [_monday_user_to_msgraph_user(u) for u in dict.fromkeys(roster)]
         aad_users = await _get_aad_users(client, USER_FIELDS)
         email_to_aad_user = {u.mail: u for u in aad_users}
         email_to_aad_directory_id = {u.mail: u.id for u in aad_users}

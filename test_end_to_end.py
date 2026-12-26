@@ -298,6 +298,19 @@ class StartOrchestrationTests(SyncTestCase):
 
 
 class PullFromMondayTests(SyncTestCase):
+    async def test_http_failure_rejects_usable_roster(self):
+        partial = web.json_response(_monday_board([SAM]), status=500, reason="private detail")
+        self.route("POST", "api.monday.com/v2", partial)
+        with self.assertRaisesRegex(RuntimeError, r"^Monday roster request failed \(HTTP 500\)$"):
+            await self.activity("pull_from_monday", {})
+
+    async def test_graphql_errors_reject_partial_roster(self):
+        partial = _monday_board([SAM])
+        partial["errors"] = [{"message": "private detail"}]
+        self.route("POST", "api.monday.com/v2", partial)
+        with self.assertRaisesRegex(RuntimeError, "^Monday roster query returned errors$"):
+            await self.activity("pull_from_monday", {})
+
     async def test_roster_survives_the_trip_between_activities(self):
         self.assertEqual(await self.activity("pull_from_monday", {}), ROSTER)
         self.assertEqual(self.boards_queried, [DEFAULT_BOARD])
@@ -343,6 +356,27 @@ class PushToAadTests(SyncTestCase):
                 ("POST", "/v1.0/groups/id-active/members/$ref"): reference,
                 ("POST", "/v1.0/groups/id-altos/members/$ref"): reference,
             },
+        )
+
+    async def test_duplicate_new_singer_is_invited_and_added_to_groups_once(self):
+        newbie = _user("New Comer", "Alto 1")
+        self.route("POST", f"{GRAPH}/v1.0/invitations", {"invitedUser": {"id": "id-new"}})
+        self.route("PATCH", f"{GRAPH}/v1.0/users/id-new", None)
+        self.route("POST", f"{GRAPH}/v1.0/users/id-new/extensions", _extension(newbie))
+        for group in ("active", "altos"):
+            self.route("POST", f"{GRAPH}/v1.0/groups/id-{group}/members/$ref", None)
+
+        await self.activity("push_to_aad", ROSTER + [newbie, newbie])
+
+        self.assertEqual(
+            self.writes_to(GRAPH),
+            [
+                ("PATCH", "/v1.0/users/id-new"),
+                ("POST", "/v1.0/groups/id-active/members/$ref"),
+                ("POST", "/v1.0/groups/id-altos/members/$ref"),
+                ("POST", "/v1.0/invitations"),
+                ("POST", "/v1.0/users/id-new/extensions"),
+            ],
         )
 
     async def test_changed_singer_is_patched_and_moved(self):
@@ -483,6 +517,14 @@ class PushToGaggleTests(SyncTestCase):
 
 
 class OrchestrationTests(SyncTestCase):
+    def test_failed_pull_stops_before_either_push(self):
+        context = MagicMock()
+        steps = FUNCTIONS[ORCHESTRATOR].get_user_function().orchestrator_function(context)
+        next(steps)
+        with self.assertRaisesRegex(RuntimeError, "pull failed"):
+            steps.throw(RuntimeError("pull failed"))
+        context.call_activity_with_retry.assert_called_once()
+
     async def test_full_sync(self):
         """Replays the orchestrator as the Durable Functions host would, running each activity it asks for"""
         orchestrate = FUNCTIONS[ORCHESTRATOR].get_user_function()

@@ -69,6 +69,13 @@ async def get_monday_roster(api_key: str, webhook_event: dict) -> list[MondayUse
     outer_json = {"query": query, "variables": vars}
     async with httpx.AsyncClient() as client:
         response = await client.post(url=API_URL, json=outer_json, headers=headers)
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError:
+        raise RuntimeError(f"Monday roster request failed (HTTP {response.status_code})") from None
     j = json.loads(response.text)
+    # A partial roster would make missing members look like departures.
+    if j.get("errors"):
+        raise RuntimeError("Monday roster query returned errors")
     roster = [MondayUser.from_board_api(item) for item in j["data"]["boards"][0]["items_page"]["items"]]
     return roster
