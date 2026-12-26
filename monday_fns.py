@@ -51,6 +51,7 @@ async def get_monday_roster(api_key: str, webhook_event: dict) -> list[MondayUse
               title
             }
             items_page(limit:500) {
+                cursor
                 items {
                     name
                     column_values {
@@ -69,6 +70,14 @@ async def get_monday_roster(api_key: str, webhook_event: dict) -> list[MondayUse
     outer_json = {"query": query, "variables": vars}
     async with httpx.AsyncClient() as client:
         response = await client.post(url=API_URL, json=outer_json, headers=headers)
+    if response.status_code != 200:
+        raise RuntimeError(f"Monday roster request failed (HTTP {response.status_code})")
     j = json.loads(response.text)
-    roster = [MondayUser.from_board_api(item) for item in j["data"]["boards"][0]["items_page"]["items"]]
-    return roster
+    # A partial roster would make missing members look like departures.
+    if j.get("errors"):
+        raise RuntimeError("Monday roster query returned errors")
+    board, = j["data"]["boards"]
+    page = board["items_page"]
+    if page["cursor"] is not None or not isinstance(page["items"], list):
+        raise RuntimeError("Monday returned an incomplete roster")
+    return [MondayUser.from_board_api(item) for item in page["items"]]
