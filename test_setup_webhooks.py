@@ -1,5 +1,7 @@
 import json
 
+from aiohttp import web
+
 import setup_webhooks
 from fake_cloud import Call, FakeCloudTestCase
 
@@ -43,6 +45,29 @@ class SetupWebhooksTests(FakeCloudTestCase):
         with self.assertRaisesRegex(RuntimeError, "voice_part"):
             await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook")
         self.assertEqual(self.created, [])
+
+    async def _assert_creation_stops_after_column_query(self):
+        with self.assertRaises(RuntimeError):
+            await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook")
+        calls = self.calls_to("api.monday.com")
+        self.assertEqual(len(calls), 1)
+        query = calls[0].json["query"]
+        self.assertIn("columns", query)
+        self.assertNotIn("create_webhook", query)
+
+    async def test_rejects_complete_columns_with_graphql_errors(self):
+        def partial_result(call: Call):
+            return self._monday(call) | {"errors": [{"message": "Column lookup failed"}]}
+
+        self.route("POST", "api.monday.com/v2", partial_result)
+        await self._assert_creation_stops_after_column_query()
+
+    async def test_rejects_complete_columns_with_http_503(self):
+        def unavailable(call: Call):
+            return web.json_response(self._monday(call), status=503)
+
+        self.route("POST", "api.monday.com/v2", unavailable)
+        await self._assert_creation_stops_after_column_query()
 
     async def test_reports_webhooks_that_were_not_deleted(self):
         def delete(call: Call):
