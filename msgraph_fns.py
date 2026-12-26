@@ -1,5 +1,5 @@
 import asyncio
-
+import json
 import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
@@ -7,6 +7,8 @@ from typing import AsyncIterator
 from asyncio_pool import AioPool
 from azure.identity.aio import DefaultAzureCredential
 from inflection import camelize
+from kiota_abstractions.base_request_configuration import RequestConfiguration
+from kiota_http.middleware.options import BodyInspectionHandlerOption
 from msgraph import GraphServiceClient
 from msgraph.generated.groups.groups_request_builder import GroupsRequestBuilder
 from msgraph.generated.models.group import Group
@@ -224,62 +226,87 @@ async def sync_all_group_membership(roster: list[MondayUser], email_to_user_id: 
             await client.groups.by_group_id(group.id).members.by_directory_object_id(user_id).ref.delete()
             logging.info(f"Removed {email} from {group.display_name}")
 
-        async def sync_one_group_membership(email_list: EmailList, pool: AioPool) -> None:
+        async def membership_changes(email_list: EmailList) -> tuple[Group, set[str], set[str]]:
             aad_group = email_prefix_to_aad_group[email_list.email_prefix]
             current_members = await _get_aad_group_members(client, aad_group)
 
-            current_emails = {m.mail for m in current_members}
+            current_emails = set()
+            for member in current_members:
+                if not getattr(member, "mail", None):
+                    raise RuntimeError(f"Missing member email in {aad_group.mail} membership")
+                current_emails.add(member.mail)
+
             roster_emails = {u.email for u in roster if email_list.roster_filter(u)}
             target_emails = roster_emails | USERS_IN_EVERY_EMAIL_LIST
-            emails_to_add = target_emails - current_emails
-            emails_to_remove = current_emails - target_emails
+            return aad_group, target_emails - current_emails, current_emails - target_emails
 
-            for email in emails_to_add:
-                pool.spawn_n(add_group_member(aad_group, email))
-
-            for email in emails_to_remove:
-                pool.spawn_n(remove_group_member(aad_group, email))
-
+        # Finish every membership read before scheduling any changes.
+        changes = await _run_concurrently(membership_changes, EMAIL_LISTS)
         async with AioPool(size=MAX_CONCURRENCY) as pool:
-            for email_list in EMAIL_LISTS:
-                pool.spawn_n(sync_one_group_membership(email_list, pool))
+            writes = []
+            for group, emails_to_add, emails_to_remove in changes:
+                for email in emails_to_add:
+                    writes.append(pool.spawn_n(add_group_member(group, email)))
+                for email in emails_to_remove:
+                    writes.append(pool.spawn_n(remove_group_member(group, email)))
+            await asyncio.gather(*writes)
+
+
+async def _get_group_pages(builder, resource: str, query_parameters=None) -> list:
+    items = []
+    seen_links = set()
+    while True:
+        inspection = BodyInspectionHandlerOption(inspect_response_body=True)
+        config = RequestConfiguration(query_parameters=query_parameters, options=[inspection])
+        page = await builder.get(request_configuration=config)
+
+        # Kiota decodes a non-array value as [] and a non-string next link as None.
+        # Neither should make an incomplete listing look complete.
+        raw = json.loads(inspection.response_body) if inspection.response_body else {}
+        if (
+            page is None
+            or not isinstance(page.value, list)
+            or not isinstance(raw.get("value"), list)
+            or raw.get("@odata.nextLink") != page.odata_next_link
+        ):
+            raise RuntimeError(f"Failed to query {resource} from AAD")
+
+        items.extend(page.value)
+        next_link = page.odata_next_link
+        if next_link is None:
+            return items
+        if not next_link.strip() or next_link in seen_links:
+            raise RuntimeError(f"Invalid or repeated next link for {resource}")
+        seen_links.add(next_link)
+        builder = builder.with_url(next_link)
+        query_parameters = None
 
 
 async def _get_aad_groups(client: GraphServiceClient) -> list[Group]:
-    request_configuration = GroupsRequestBuilder.GroupsRequestBuilderGetRequestConfiguration(
-        query_parameters=GroupsRequestBuilder.GroupsRequestBuilderGetQueryParameters(
-            select=["id", "displayName", "mail"],
-        ),
-    )
-    aad_groups = await client.groups.get(request_configuration=request_configuration)
-    if aad_groups and aad_groups.value:
-        logging.info(f"Found {len(aad_groups.value)} groups in AAD")
-        return aad_groups.value
-    else:
+    query = GroupsRequestBuilder.GroupsRequestBuilderGetQueryParameters(select=["id", "displayName", "mail"])
+    aad_groups = await _get_group_pages(client.groups, "groups", query)
+    if not aad_groups:
         raise RuntimeError("Failed to query groups from AAD")
+    logging.info(f"Found {len(aad_groups)} groups in AAD")
+    return aad_groups
 
 
 async def _get_aad_group_members(client: GraphServiceClient, group: Group) -> list[User]:
-    members = await client.groups.by_group_id(group.id).members.get()
-    if members and hasattr(members, "value"):
-        logging.info(f"Found {len(members.value)} members of {group.mail}")
-        return members.value
-    else:
-        raise RuntimeError(f"Failed to query {group.mail} membership from AAD")
+    builder = client.groups.by_group_id(group.id).members
+    members = await _get_group_pages(builder, f"{group.mail} membership")
+    logging.info(f"Found {len(members)} members of {group.mail}")
+    return members
 
 
 async def get_group_member_names(email_prefix: str) -> list[str]:
     async with _create_client() as client:
-        request_configuration = GroupsRequestBuilder.GroupsRequestBuilderGetRequestConfiguration(
-            query_parameters=GroupsRequestBuilder.GroupsRequestBuilderGetQueryParameters(
-                select=["id", "mail"], filter=f"startsWith(mail, '{email_prefix}@')"
-            ),
+        query = GroupsRequestBuilder.GroupsRequestBuilderGetQueryParameters(
+            select=["id", "mail"], filter=f"startsWith(mail, '{email_prefix}@')"
         )
-        groups = await client.groups.get(request_configuration=request_configuration)
-        if len(groups.value) != 1:
+        groups = await _get_group_pages(client.groups, "groups", query)
+        if len(groups) != 1:
             raise ValueError(f"Could not find unique group with email prefix {email_prefix}@")
-        group = groups.value[0]
-        members = await _get_aad_group_members(client, group)
+        members = await _get_aad_group_members(client, groups[0])
         return [u.display_name for u in members]
 
 
