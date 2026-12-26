@@ -47,10 +47,10 @@ async def _request(client: httpx.AsyncClient, method: str, url: str, json: objec
         except httpx.TransportError as e:
             if delay is None:
                 raise
-            problem = repr(e)
+            problem = type(e).__name__
         if delay is None:
             break
-        logging.warning(f"{method} {url} failed ({problem}); retrying in {delay}s")
+        logging.warning("Gaggle %s failed (%s), retrying in %ss", method, problem, delay)
         await asyncio.sleep(delay)
     response.raise_for_status()
     return response
@@ -65,7 +65,7 @@ async def _get_group_members(client: httpx.AsyncClient, email_list: EmailList) -
     if not isinstance(payload, list):
         raise ValueError(f"Expected a membership array for {email_list.email_prefix}")
     members = [GroupMember(email=d["email"], name=d["name"]) for d in payload]
-    logging.info(f"Found {len(members)} members of {_list_email(email_list)}")
+    logging.info("Found %d members in Gaggle group", len(members))
     return members
 
 
@@ -74,19 +74,19 @@ async def _add_group_members(
 ):
     if not members_to_add:
         return
-    logging.info(f"Will add {members_to_add} to {_list_email(email_list)}")
+    logging.info("Adding members to Gaggle group (count=%d)", len(members_to_add))
     url = f"{_list_url(email_list)}/members"
     await _request(client, "PUT", url, json=[m.as_dict() for m in members_to_add])
 
 
 async def _update_group_member(client: httpx.AsyncClient, email_list: EmailList, member: EmailListMember):
-    logging.info(f"Will update {member} in {_list_email(email_list)}")
+    logging.info("Updating Gaggle group member")
     url = f"{_list_url(email_list)}/member/{member.email}"
     await _request(client, "POST", url, json=member.as_dict())
 
 
 async def _remove_group_member(client: httpx.AsyncClient, email_list: EmailList, member: EmailListMember):
-    logging.info(f"Will remove {member.email} from {_list_email(email_list)}")
+    logging.info("Removing Gaggle group member")
     url = f"{_list_url(email_list)}/member/{member.email}"
     try:
         await _request(client, "DELETE", url)
