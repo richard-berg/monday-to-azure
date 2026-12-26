@@ -1,5 +1,7 @@
 import json
 from contextlib import suppress
+from io import StringIO
+from unittest.mock import patch
 
 from aiohttp import web
 
@@ -28,10 +30,41 @@ class SetupWebhooksTests(FakeCloudTestCase):
         columns = [{"id": f"id_{t}", "title": t} for t in self.titles]
         return {"data": {"boards": [{"columns": columns}]}}
 
+    async def test_negative_limit_rejected_before_creation(self):
+        with self.assertRaisesRegex(ValueError, "limit must be non-negative"):
+            await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook", limit=-1)
+        self.assertEqual(self.created, [])
+
+    async def test_cli_rejects_negative_limit_before_any_requests(self):
+        with (
+            patch("sys.argv", ["setup_webhooks.py", "create", "--limit", "-1"]),
+            patch("sys.stderr", new_callable=StringIO) as stderr,
+            self.assertRaises(SystemExit) as error,
+        ):
+            await setup_webhooks.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--limit must be non-negative", stderr.getvalue())
+        self.assertEqual(self.calls, [])
+
+    async def test_zero_limit_creates_nothing(self):
+        ids = await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook", limit=0)
+        self.assertEqual(ids, [])
+        self.assertEqual(self.created, [])
+
+    async def test_positive_limit_creates_only_the_requested_prefix(self):
+        ids = await setup_webhooks.create_webhooks("monday!", 42, "https://example.com/hook", limit=4)
+        self.assertEqual(ids, ["1", "2", "3", "4"])
+        self.assertEqual(
+            [c["event"] for c in self.created],
+            ["create_item", "item_deleted", "change_name", "change_specific_column_value"],
+        )
+        self.assertEqual(json.loads(self.created[3]["config"]), {"columnId": "id_Chorus Emails"})
+
     async def test_covers_everything_we_sync(self):
         key = await setup_webhooks.get_api_key()
         ids = await setup_webhooks.create_webhooks(key, 42, "https://example.com/hook")
         self.assertEqual(len(ids), 9)
+        self.assertEqual(len(self.created), 9)
         self.assertEqual({(c["board"], c["url"]) for c in self.created}, {("42", "https://example.com/hook")})
         self.assertEqual(
             [c["event"] for c in self.created if c["config"] is None], ["create_item", "item_deleted", "change_name"]
