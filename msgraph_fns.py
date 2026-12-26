@@ -1,12 +1,18 @@
 import asyncio
-
 import logging
+import re
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import AsyncIterator, Iterable, TypeGuard
 
+import httpx
 from asyncio_pool import AioPool
 from azure.identity.aio import DefaultAzureCredential
 from inflection import camelize
+from kiota_abstractions.api_error import APIError
+from kiota_abstractions.base_request_configuration import RequestConfiguration
+from kiota_abstractions.native_response_handler import NativeResponseHandler
+from kiota_http.middleware.options import ResponseHandlerOption
+from kiota_serialization_json.json_parse_node import JsonParseNode
 from msgraph import GraphServiceClient
 from msgraph.generated.groups.groups_request_builder import GroupsRequestBuilder
 from msgraph.generated.models.group import Group
@@ -18,7 +24,7 @@ from msgraph.generated.users.users_request_builder import UsersRequestBuilder
 
 
 from email_lists import EMAIL_LISTS, USERS_IN_EVERY_EMAIL_LIST, YES, EmailList
-from monday_fns import MondayUser
+from monday_fns import MondayUser, read_json_object, valid_email, validate_roster
 
 MSGRAPH_SCOPES = ["https://graph.microsoft.com/.default"]
 
@@ -57,62 +63,290 @@ MIN_USERS = 10
 async def _create_client() -> AsyncIterator[GraphServiceClient]:
     # The client needs its credential to stay open for as long as it's making requests
     async with DefaultAzureCredential() as credential:
-        yield GraphServiceClient(credentials=credential, scopes=MSGRAPH_SCOPES)
+        client = GraphServiceClient(credentials=credential, scopes=MSGRAPH_SCOPES)
+        try:
+            yield client
+        except (httpx.HTTPError, httpx.InvalidURL, APIError):
+            raise RuntimeError("AAD request failed") from None
+        finally:
+            # The SDK creates a separate HTTP pool per adapter and exposes no public close method.
+            http_client = getattr(client.request_adapter, "_http_client", None)
+            if isinstance(http_client, httpx.AsyncClient):
+                await http_client.aclose()
+                # AsyncGraphTransport currently inherits the no-op AsyncBaseTransport.aclose.
+                wrapper = getattr(http_client, "_transport", None)
+                transport = getattr(wrapper, "transport", None)
+                if (
+                    isinstance(transport, httpx.AsyncHTTPTransport)
+                    and isinstance(wrapper, httpx.AsyncBaseTransport)
+                    and type(wrapper).aclose is httpx.AsyncBaseTransport.aclose
+                ):
+                    await transport.aclose()
+
+
+def _valid_id(value: object) -> TypeGuard[str]:
+    # IDs are also interpolated into Graph collection paths and directory references.
+    return isinstance(value, str) and re.fullmatch(r"[^\W_][\w.-]*", value) is not None
+
+
+async def _get_pages(builder, collection: str, query_parameters=None) -> list[dict]:
+    """Read every page, keeping opaque continuations on the original Graph collection."""
+    rows: list[dict] = []
+    seen_links = set()
+    prefix = f"https://graph.microsoft.com/v1.0/{collection}?"
+    count = None
+    while True:
+        # The SDK's normal decoder can accept HTTP 206 and coerce invalid collections to [].
+        config = RequestConfiguration(
+            query_parameters=query_parameters, options=[ResponseHandlerOption(NativeResponseHandler())]
+        )
+        try:
+            response = await builder.get(request_configuration=config)
+        except ValueError:
+            raise RuntimeError("Failed to query AAD") from None
+        if response is None or response.status_code != 200:
+            raise RuntimeError("Incomplete response from AAD")
+        page = read_json_object(response)
+        if (
+            "error" in page
+            or "errors" in page
+            or "@odata.deltaLink" in page
+            or not isinstance(page.get("value"), list)
+            or any(not isinstance(row, dict) or "@removed" in row or "error" in row for row in page["value"])
+        ):
+            raise RuntimeError("Invalid collection from AAD")
+        if "@odata.count" in page:
+            total = page["@odata.count"]
+            if type(total) is not int or total < 0 or (count is not None and total != count):
+                raise RuntimeError("Invalid collection count from AAD")
+            count = total
+        rows.extend(page["value"])
+        if "@odata.nextLink" not in page:
+            if count is not None and count != len(rows):
+                raise RuntimeError("Incomplete collection from AAD")
+            return rows
+
+        link = page["@odata.nextLink"]
+        if (
+            not isinstance(link, str)
+            or not link.startswith(prefix)
+            or not re.search(r"^[^=&]+=[^&]+(?:&[^=&]+=[^&]+)*$", link[len(prefix):])
+            or re.search(r"%(?![0-9a-fA-F]{2})", link)
+            or not link.isprintable()
+            or any(c.isspace() for c in link)
+            or "#" in link
+            or link in seen_links
+        ):
+            raise RuntimeError("Invalid or repeated next link from AAD")
+        seen_links.add(link)
+        builder = builder.with_url(link)
+        query_parameters = None
+
+
+def _directory_ids(entries: Iterable[tuple[str | None, str | None]]) -> dict[str, str]:
+    """Both email and directory ID must uniquely identify the same account."""
+    by_email: dict[str, tuple[str, str]] = {}
+    seen_ids = set()
+    for email, user_id in entries:
+        if not _valid_id(user_id):
+            raise RuntimeError("Missing or invalid directory ID")
+        if user_id.casefold() in seen_ids:
+            raise RuntimeError("Conflicting directory identities")
+        seen_ids.add(user_id.casefold())
+        if email is None:
+            continue  # Directory objects with null mail are not email identities.
+        if not valid_email(email):
+            raise RuntimeError("Missing or invalid directory email")
+        if email.casefold() in by_email:
+            raise RuntimeError("Conflicting directory identities")
+        by_email[email.casefold()] = (email, user_id)
+    return dict(by_email.values())
 
 
 async def _get_aad_users(client: GraphServiceClient, fields) -> list[User]:
-    request_configuration = UsersRequestBuilder.UsersRequestBuilderGetRequestConfiguration(
-        query_parameters=UsersRequestBuilder.UsersRequestBuilderGetQueryParameters(
-            select=[camelize(f, False) for f in fields],
-            expand=["extensions"],
-            top=MAX_USERS,
-        )
+    query = UsersRequestBuilder.UsersRequestBuilderGetQueryParameters(
+        select=[camelize(f, False) for f in fields], expand=["extensions"], top=MAX_USERS
     )
-    aad_users = []
-
-    results = await client.users.get(request_configuration=request_configuration)
-    if results and results.value:
-        aad_users.extend(results.value)
-
-    while results is not None and results.odata_next_link is not None:
-        results = await client.users.with_url(results.odata_next_link).get()
-        if results and results.value:
-            aad_users.extend(results.value)
-
-    num_users = len(aad_users)
-    logging.info(f"Found {num_users} users in AAD")
-    if num_users >= MIN_USERS:
-        return aad_users
-    else:
+    rows = await _get_pages(client.users, "users", query)
+    if len(rows) < MIN_USERS:
         raise RuntimeError("Failed to query users from AAD")
+    users = []
+    for row in rows:
+        if (
+            "mail" not in row
+            or not _valid_id(row.get("id"))
+            or row.get("@odata.type", "#microsoft.graph.user") != "#microsoft.graph.user"
+            or any(
+                row.get(k) is not None and not isinstance(row[k], str)
+                for k in ("mail", "displayName", "mobilePhone", "department", "jobTitle")
+            )
+        ):
+            raise RuntimeError("Invalid directory user in AAD")
+        extensions = row.get("extensions", [])
+        if not isinstance(extensions, list) or "extensions@odata.nextLink" in row:
+            raise RuntimeError("Incomplete user extensions in AAD")
+        seen_extensions = set()
+        for extension in extensions:
+            if not isinstance(extension, dict) or not _valid_id(extension.get("id")):
+                raise RuntimeError("Invalid user extension in AAD")
+            if extension["id"] in seen_extensions:
+                raise RuntimeError("Repeated user extension in AAD")
+            seen_extensions.add(extension["id"])
+        try:
+            users.append(JsonParseNode(row).get_object_value(User))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise RuntimeError("Invalid directory user in AAD") from None
+    logging.info(f"Found {len(users)} users in AAD")
+    return users
+
+
+async def _list_groups(client: GraphServiceClient, query) -> list[Group]:
+    records = await _get_pages(client.groups, "groups", query)
+    groups = []
+    seen = set()
+    for row in records:
+        group_id, mail = row.get("id"), row.get("mail")
+        if not _valid_id(group_id):
+            raise RuntimeError("Missing or invalid group ID in AAD")
+        if group_id.casefold() in seen:
+            raise RuntimeError("Repeated group ID in AAD")
+        seen.add(group_id.casefold())
+        if not valid_email(mail):
+            raise RuntimeError("Missing or invalid group email in AAD")
+        if (
+            row.get("@odata.type", "#microsoft.graph.group") != "#microsoft.graph.group"
+            or (row.get("displayName") is not None and not isinstance(row["displayName"], str))
+        ):
+            raise RuntimeError("Invalid group in AAD")
+        groups.append(Group(id=group_id, mail=mail, display_name=row.get("displayName")))
+    return groups
+
+
+async def _get_aad_groups(client: GraphServiceClient) -> list[Group]:
+    query = GroupsRequestBuilder.GroupsRequestBuilderGetQueryParameters(select=["id", "displayName", "mail"])
+    groups = await _list_groups(client, query)
+    if not groups:
+        raise RuntimeError("Failed to query groups from AAD")
+    logging.info(f"Found {len(groups)} groups in AAD")
+    return groups
+
+
+async def _get_aad_group_members(client: GraphServiceClient, group: Group) -> list[User]:
+    builder = client.groups.by_group_id(group.id).members
+    records = await _get_pages(builder, f"groups/{group.id}/members")
+    members = []
+    seen = set()
+    for row in records:
+        if not _valid_id(row.get("id")) or row["id"].casefold() in seen:
+            raise RuntimeError("Invalid or repeated member ID in AAD")
+        seen.add(row["id"].casefold())
+        if (
+            row.get("@odata.type", "#microsoft.graph.user") != "#microsoft.graph.user"
+            or (row.get("mail") is not None and not valid_email(row["mail"]))
+            or (row.get("displayName") is not None and not isinstance(row["displayName"], str))
+        ):
+            raise RuntimeError("Invalid member in AAD")
+        members.append(User(id=row["id"], mail=row.get("mail"), display_name=row.get("displayName")))
+    return members
+
+
+async def get_group_member_names(email_prefix: str) -> list[str]:
+    async with _create_client() as client:
+        query = GroupsRequestBuilder.GroupsRequestBuilderGetQueryParameters(
+            select=["id", "mail"], filter=f"startsWith(mail, '{email_prefix}@')"
+        )
+        groups = await _list_groups(client, query)
+        if len(groups) != 1 or groups[0].mail.partition("@")[0].casefold() != email_prefix.casefold():
+            raise ValueError("Could not find unique group with requested email prefix")
+        members = await _get_aad_group_members(client, groups[0])
+        if any(not (member.display_name or "").strip() for member in members):
+            raise RuntimeError("Missing member display name in AAD")
+        return [u.display_name for u in members]
+
+
+MembershipChange = tuple[Group, set[str], set[str]]
+
+
+class _DirectorySnapshot(dict[str, str]):
+    """Carry the preflight result between the two calls in the same AAD activity."""
+
+    def __init__(self, ids: dict[str, str], roster: list[MondayUser], changes: list[MembershipChange]):
+        super().__init__(ids)
+        self._ids = ids
+        self._roster = roster
+        self._changes = changes
+
+    def take_changes(self, roster: list[MondayUser]) -> list[MembershipChange]:
+        if roster != self._roster or self != self._ids:
+            raise RuntimeError("Invalid or stale directory snapshot")
+        changes, self._changes = self._changes, []
+        return changes
+
+
+async def _plan_memberships(
+    client: GraphServiceClient, roster: list[MondayUser], ids: dict[str, str], *, creating_guests: bool
+) -> list[MembershipChange]:
+    managed = {email_list.email_prefix for email_list in EMAIL_LISTS}
+    groups: dict[str, Group] = {}
+    for group in await _get_aad_groups(client):
+        prefix = group.mail.partition("@")[0].casefold()
+        if prefix in managed:
+            if prefix in groups:
+                raise RuntimeError("Ambiguous group in AAD")
+            groups[prefix] = group
+    if managed - groups.keys():
+        raise RuntimeError("Missing managed group in AAD")
+
+    # Never reinterpret a case-only mismatch as a new guest and a departure.
+    addresses = {email.casefold(): email for email in ids}
+    requested = {user.email for user in roster}
+    for email in requested | USERS_IN_EVERY_EMAIL_LIST:
+        if addresses.setdefault(email.casefold(), email) != email:
+            raise RuntimeError("Conflicting directory identities")
+    available = set(ids)
+    if creating_guests:
+        available.update(requested)
+
+    async def plan_one(email_list: EmailList) -> MembershipChange:
+        group = groups[email_list.email_prefix]
+        current = set()
+        for member in await _get_aad_group_members(client, group):
+            if not member.mail or ids.get(member.mail) != member.id:
+                raise RuntimeError("Unverified member identity in AAD")
+            current.add(member.mail)
+        target = {u.email for u in roster if email_list.roster_filter(u)} | USERS_IN_EVERY_EMAIL_LIST
+        if target - available:
+            raise RuntimeError("Missing directory identity for group membership")
+        return group, target - current, current - target
+
+    return await _run_concurrently(plan_one, EMAIL_LISTS)
 
 
 async def upsert_aad_users(roster: list[MondayUser]) -> dict[str, str]:
-    """Given a desired roster, create and/or update AAD users as needed.
-
-    Returns a map from email address -> AAD directory ID
-    """
+    """Validate the complete directory before issuing any invitations or attribute updates."""
+    roster = validate_roster(roster)
     async with _create_client() as client:
-        roster_users = [_monday_user_to_msgraph_user(u) for u in roster]
-        aad_users = await _get_aad_users(client, USER_FIELDS)
-        email_to_aad_user = {u.mail: u for u in aad_users}
-        email_to_aad_directory_id = {u.mail: u.id for u in aad_users}
+        users = await _get_aad_users(client, USER_FIELDS)
+        ids = _directory_ids((u.mail, u.id) for u in users)
+        by_email = {u.mail: u for u in users}
+        changes = await _plan_memberships(client, roster, ids, creating_guests=True)
 
-        async def upsert_aad_user(roster_user: User) -> None:
-            if not roster_user.mail:
-                logging.warn(f"'{roster_user.display_name}' has no email address -- skipping!")
-                return
-            try:
-                aad_user = email_to_aad_user[roster_user.mail]
-            except KeyError:
-                new_user_id = await _create_AAD_guest(client, roster_user.mail, roster_user.display_name)
-                aad_user = User(id=new_user_id, mail=roster_user.mail)
-                email_to_aad_directory_id[aad_user.mail] = aad_user.id
+        async def invite(user: MondayUser) -> tuple[str, str]:
+            return user.email, await _create_AAD_guest(client, user.email, user.name)
 
-            await _update_AAD_user_if_necessary(client, aad_user, roster_user)
+        new_users = [u for u in roster if u.email not in ids]
+        if new_users:
+            invited = await _run_concurrently(invite, new_users)
+            # An invitation must not redirect a subsequent patch to another account.
+            ids = _directory_ids([(u.mail, u.id) for u in users] + invited)
+            for email, user_id in invited:
+                by_email[email] = User(id=user_id, mail=email)
 
-        await _run_concurrently(upsert_aad_user, roster_users)
-        return email_to_aad_directory_id
+        async def update(user: MondayUser) -> None:
+            await _update_AAD_user_if_necessary(client, by_email[user.email], _monday_user_to_msgraph_user(user))
+
+        await _run_concurrently(update, roster)
+        return _DirectorySnapshot(ids, roster, changes)
 
 
 async def _run_concurrently(fn, iterable):
@@ -138,16 +372,26 @@ def _monday_user_to_msgraph_user(monday_user: MondayUser) -> User:
 
 async def _create_AAD_guest(client: GraphServiceClient, mail: str, display_name: str) -> str:
     """Create a guest user in AAD with the given email & display name. Returns the AAD directory ID of the new User."""
-    logging.info(f"Will add {mail} as AAD guest")
     request_body = Invitation()
     request_body.invited_user_email_address = mail
     request_body.invited_user_display_name = display_name
     request_body.invite_redirect_url = SERVICE_URL
     request_body.send_invitation_message = False
-    result = await client.invitations.post(body=request_body)
-    logging.info(f"Added {mail} as AAD guest with ID {result.invited_user.id}")
-
-    return result.invited_user.id
+    config = RequestConfiguration(options=[ResponseHandlerOption(NativeResponseHandler())])
+    response = await client.invitations.post(body=request_body, request_configuration=config)
+    if response is None or response.status_code not in (200, 201):
+        raise RuntimeError("Failed to invite AAD guest")
+    result = read_json_object(response)
+    guest = result.get("invitedUser")
+    if (
+        "error" in result
+        or "errors" in result
+        or not isinstance(guest, dict)
+        or not _valid_id(guest.get("id"))
+        or result.get("invitedUserEmailAddress", mail) != mail
+    ):
+        raise RuntimeError("Invalid guest identity in AAD")
+    return guest["id"]
 
 
 async def _update_AAD_user_if_necessary(
@@ -169,118 +413,52 @@ async def _update_AAD_user_properties(client: GraphServiceClient, aad_user: User
             need_update = True
 
     if need_update:
-        logging.info(f"Will update properties on {aad_user.mail}")
         await client.users.by_user_id(aad_user.id).patch(body=request_body)
-        logging.info(f"Updated properties on {aad_user.mail}")
-    else:
-        logging.info(f"Properties of {aad_user.mail} are already in sync")
 
 
 async def _update_AAD_user_extensions(client: GraphServiceClient, aad_user: User, roster_user: User) -> None:
     aad_extensions_by_id = {e.id: e for e in (aad_user.extensions or [])}
     for extension in roster_user.extensions or []:
-        try:
-            aad_extension = aad_extensions_by_id[extension.id]
-            if extension.additional_data == aad_extension.additional_data:
-                logging.info(f"Extended properties of {aad_user.mail}/{extension.id} are already in sync")
-            else:
-                logging.info(f"Will update extended properties on {aad_user.mail}/{extension.id}")
-                await client.users.by_user_id(aad_user.id).extensions.by_extension_id(extension.id).patch(
-                    extension
-                )
-
-                logging.info(f"Updated extended properties on {aad_user.mail}/{extension.id}")
-        except KeyError:
-            logging.info(f"Will add extended properties to {aad_user.mail}/{extension.id}")
+        existing = aad_extensions_by_id.get(extension.id)
+        if existing is None:
             await client.users.by_user_id(aad_user.id).extensions.post(extension)
-            logging.info(f"Added extended properties to {aad_user.mail}/{extension.id}")
+        elif extension.additional_data != existing.additional_data:
+            await client.users.by_user_id(aad_user.id).extensions.by_extension_id(extension.id).patch(extension)
 
 
-async def sync_all_group_membership(roster: list[MondayUser], email_to_user_id: dict[str, str] = {}) -> None:
+async def sync_all_group_membership(
+    roster: list[MondayUser], email_to_user_id: dict[str, str] | None = None
+) -> None:
+    roster = validate_roster(roster)
     async with _create_client() as client:
-        if not email_to_user_id:
-            aad_users = await _get_aad_users(client, USER_KEYS)
-            email_to_user_id = {u.mail: u.id for u in aad_users}
+        if email_to_user_id is not None:
+            if not isinstance(email_to_user_id, dict) or not email_to_user_id or None in email_to_user_id:
+                raise RuntimeError("Invalid directory mapping")
+            ids = _directory_ids(email_to_user_id.items())
+        else:
+            users = await _get_aad_users(client, USER_KEYS)
+            ids = _directory_ids((u.mail, u.id) for u in users)
 
-        aad_groups = await _get_aad_groups(client)
-        email_prefix_to_aad_group = {g.mail.split("@")[0]: g for g in aad_groups}
+        changes = email_to_user_id.take_changes(roster) if isinstance(email_to_user_id, _DirectorySnapshot) else []
+        if not changes:
+            changes = await _plan_memberships(client, roster, ids, creating_guests=False)
 
         async def add_group_member(group: Group, email: str) -> None:
-            try:
-                user_id = email_to_user_id[email]
-            except KeyError:
-                logging.warn(f"Cannot add '{email}' to {group.display_name} because it's not in AAD!")
-                return
-
-            logging.info(f"Will add {email} to {group.display_name}")
             request_body = ReferenceCreate()
-            request_body.odata_id = f"https://graph.microsoft.com/v1.0/directoryObjects/{user_id}"
+            request_body.odata_id = f"https://graph.microsoft.com/v1.0/directoryObjects/{ids[email]}"
             await client.groups.by_group_id(group.id).members.ref.post(body=request_body)
-            logging.info(f"Added {email} to {group.display_name}")
 
         async def remove_group_member(group: Group, email: str) -> None:
-            logging.info(f"Will remove {email} from {group.display_name}")
-            user_id = email_to_user_id[email]
-            await client.groups.by_group_id(group.id).members.by_directory_object_id(user_id).ref.delete()
-            logging.info(f"Removed {email} from {group.display_name}")
-
-        async def sync_one_group_membership(email_list: EmailList, pool: AioPool) -> None:
-            aad_group = email_prefix_to_aad_group[email_list.email_prefix]
-            current_members = await _get_aad_group_members(client, aad_group)
-
-            current_emails = {m.mail for m in current_members}
-            roster_emails = {u.email for u in roster if email_list.roster_filter(u)}
-            target_emails = roster_emails | USERS_IN_EVERY_EMAIL_LIST
-            emails_to_add = target_emails - current_emails
-            emails_to_remove = current_emails - target_emails
-
-            for email in emails_to_add:
-                pool.spawn_n(add_group_member(aad_group, email))
-
-            for email in emails_to_remove:
-                pool.spawn_n(remove_group_member(aad_group, email))
+            await client.groups.by_group_id(group.id).members.by_directory_object_id(ids[email]).ref.delete()
 
         async with AioPool(size=MAX_CONCURRENCY) as pool:
-            for email_list in EMAIL_LISTS:
-                pool.spawn_n(sync_one_group_membership(email_list, pool))
-
-
-async def _get_aad_groups(client: GraphServiceClient) -> list[Group]:
-    request_configuration = GroupsRequestBuilder.GroupsRequestBuilderGetRequestConfiguration(
-        query_parameters=GroupsRequestBuilder.GroupsRequestBuilderGetQueryParameters(
-            select=["id", "displayName", "mail"],
-        ),
-    )
-    aad_groups = await client.groups.get(request_configuration=request_configuration)
-    if aad_groups and aad_groups.value:
-        logging.info(f"Found {len(aad_groups.value)} groups in AAD")
-        return aad_groups.value
-    else:
-        raise RuntimeError("Failed to query groups from AAD")
-
-
-async def _get_aad_group_members(client: GraphServiceClient, group: Group) -> list[User]:
-    members = await client.groups.by_group_id(group.id).members.get()
-    if members and hasattr(members, "value"):
-        logging.info(f"Found {len(members.value)} members of {group.mail}")
-        return members.value
-    else:
-        raise RuntimeError(f"Failed to query {group.mail} membership from AAD")
-
-
-async def get_group_member_names(email_prefix: str) -> list[str]:
-    async with _create_client() as client:
-        request_configuration = GroupsRequestBuilder.GroupsRequestBuilderGetRequestConfiguration(
-            query_parameters=GroupsRequestBuilder.GroupsRequestBuilderGetQueryParameters(
-                select=["id", "mail"], filter=f"startsWith(mail, '{email_prefix}@')"
-            ),
-        )
-        groups = await client.groups.get(request_configuration=request_configuration)
-        if len(groups.value) != 1:
-            raise ValueError(f"Could not find unique group with email prefix {email_prefix}@")
-        group = groups.value[0]
-        members = await _get_aad_group_members(client, group)
-        return [u.display_name for u in members]
+            writes = []
+            for group, emails_to_add, emails_to_remove in changes:
+                for email in emails_to_add:
+                    writes.append(pool.spawn_n(add_group_member(group, email)))
+                for email in emails_to_remove:
+                    writes.append(pool.spawn_n(remove_group_member(group, email)))
+            await asyncio.gather(*writes)
 
 
 async def get_group_email_prefixes() -> list[str]:
