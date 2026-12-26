@@ -13,14 +13,27 @@ Set up for the managed identity via: https://powers-hell.com/2022/09/12/authenti
 ## Monday.com webhooks
 
 The app syncs every 6 hours, and also whenever Monday.com tells it that the roster was
-edited. Each season's board needs its own webhooks. After updating `DEFAULT_BOARD_ID`:
+edited. Each season's board needs its own webhooks. After updating `DEFAULT_BOARD_ID`,
+save the new board's initial inventory before the first `create` run.
 
     .venv/Scripts/python.exe setup_webhooks.py list
+
+`list` shows only the ID, event and configuration for each webhook. It omits the
+callback URL. The listing alone can't tell you which webhooks were copied from
+last season's board.
+
+Create this season's webhooks and save each ID as the script prints it.
+
     .venv/Scripts/python.exe setup_webhooks.py create
 
-Then remove any that `list` showed, since they were copied from last season's board, and last
-season's own webhooks too. If `setup_webhooks.py delete` can't remove them, use the board's
-integrations page on Monday.com.
+`create` adds one webhook at a time. If it stops partway through, a later `list`
+can include both pre-existing and newly created webhooks. Compare the IDs with
+the initial inventory and the saved `create` output before cleanup.
+
+On the new board, remove only webhooks you've confirmed are obsolete copies.
+Leave any you're unsure about in place. Also remove last season's own webhooks
+from last season's board. If `setup_webhooks.py delete` can't remove a webhook,
+use that board's integrations page on Monday.com.
 
 ## Testing & upgrades
 
