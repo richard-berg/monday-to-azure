@@ -20,6 +20,7 @@ from azure.functions.timer import TimerRequest
 
 import function_app
 import gaggle_fns
+import msgraph_fns
 from email_lists import EMAIL_LISTS, USERS_IN_EVERY_EMAIL_LIST
 from fake_cloud import Call, FakeCloudTestCase
 from monday_fns import MondayUser
@@ -188,7 +189,7 @@ def _monday_board(roster: list[MondayUser]) -> dict:
         }
         for u in roster
     ]
-    return {"data": {"boards": [{"items_page": {"items": items}}]}}
+    return {"data": {"boards": [{"items_page": {"items": items, "cursor": None}}]}}
 
 
 class FunctionRegistrationTests(SyncTestCase):
@@ -254,6 +255,167 @@ class HttpFunctionTests(SyncTestCase):
         self.assertEqual((await self._get("get_group_members", group="kazoos")).status_code, 404)
 
 
+class GraphPaginationTests(SyncTestCase):
+    more_groups = f"https://{GRAPH}/v1.0/groups?$skiptoken=more"
+
+    def _paged(self, call: Call, rows: list[dict], late_ids: set[str]):
+        url = f"https://{GRAPH}{call.url.path}?$skiptoken="
+        token = call.url.query.get("$skiptoken")
+        if token is None:
+            return {
+                "value": [row for row in rows if row["id"] not in late_ids],
+                "@odata.nextLink": url + "middle",
+            }
+        self.assertEqual(dict(call.url.query), {"$skiptoken": token})
+        if token == "middle":
+            return {"value": [], "@odata.nextLink": url + "last%2Bpage%3D"}
+        self.assertEqual(token, "last+page=")
+        return {"value": [row for row in rows if row["id"] in late_ids]}
+
+    def _groups(self, call: Call):
+        return self._paged(call, super()._groups(call)["value"], {"id-altos"})
+
+    def _group_members(self, call: Call):
+        members = super()._group_members(call)
+        if call.url.path == "/v1.0/groups/id-altos/members":
+            return self._paged(call, members["value"], {_user_id(ZOE.email), "id-former"})
+        return members
+
+    async def test_group_prefixes_include_later_groups(self):
+        self.assertCountEqual(await msgraph_fns.get_group_email_prefixes(), EXPECTED_LISTS)
+        self.assertEqual(dict(self.calls_to(GRAPH)[0].url.query), {"$select": "id,displayName,mail"})
+
+    async def test_filtered_lookup_and_member_names_follow_later_pages(self):
+        names = await msgraph_fns.get_group_member_names("altos")
+        self.assertCountEqual(names, [self.aad_users[e]["displayName"] for e in self.group_emails["altos"]])
+        self.assertEqual(
+            dict(self.calls_to(GRAPH)[0].url.query),
+            {"$select": "id,mail", "$filter": "startsWith(mail, 'altos@')"},
+        )
+
+    def _set_group_continuation(self, reply):
+        first_page = super()._groups
+
+        def groups(call: Call):
+            if "$skiptoken" in call.url.query:
+                self._check_graph_auth(call)
+                self.assertEqual(len(self.calls_to(GRAPH)), 2, "Repeated continuation request")
+                return reply
+            return {**first_page(call), "@odata.nextLink": self.more_groups}
+
+        self.route("GET", f"{GRAPH}/v1.0/groups", groups)
+
+    async def test_filtered_lookup_checks_uniqueness_across_pages(self):
+        self._set_group_continuation({"value": [{"id": "id-other", "mail": "altos@example.com"}]})
+        with self.assertRaisesRegex(ValueError, "unique group"):
+            await msgraph_fns.get_group_member_names("altos")
+
+    async def test_sync_rejects_ambiguous_managed_prefix_before_writes(self):
+        self._set_group_continuation({"value": [{"id": "id-other", "mail": "ALTOS@example.com"}]})
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous group"):
+            await msgraph_fns.sync_all_group_membership(ROSTER, {u.email: _user_id(u.email) for u in ROSTER})
+        self.assertEqual(self.writes_to(GRAPH), [])
+
+    async def test_public_listing_rejects_missing_name(self):
+        self.route("GET", f"{GRAPH}/v1.0/groups/id-altos/members", {
+            "value": [{"@odata.type": "#microsoft.graph.user", "id": "id-incomplete"}]
+        })
+        with self.assertRaisesRegex(RuntimeError, "display name"):
+            await msgraph_fns.get_group_member_names("altos")
+
+    async def test_sync_rejects_one_group_id_under_two_prefixes(self):
+        def groups(call: Call):
+            page = self._groups(call)
+            if call.url.query.get("$skiptoken") == "last+page=":
+                self.assertEqual(page["value"][0]["id"], "id-altos")
+                page["value"][0]["id"] = "id-tenors"
+            return page
+
+        self.route("GET", f"{GRAPH}/v1.0/groups", groups)
+        with self.assertRaisesRegex(RuntimeError, "Repeated group ID"):
+            await msgraph_fns.sync_all_group_membership(ROSTER, {u.email: _user_id(u.email) for u in ROSTER})
+        self.assertEqual(self.writes_to(GRAPH), [])
+
+    async def test_sync_rejects_incomplete_later_group_before_pending_removal(self):
+        self.group_emails["active"].add("former@example.com")
+        self.route("DELETE", f"{GRAPH}/v1.0/groups/id-active/members/id-former/$ref", None)
+        ids = {email: user["id"] for email, user in self.aad_users.items()}
+        for group in ({"displayName": "Incomplete"}, {"id": "other"}, {"mail": "other@example.com"}):
+            with self.subTest(group=group):
+                self.calls.clear()
+                self._set_group_continuation({"value": [group]})
+                with self.assertRaisesRegex(RuntimeError, "Missing or invalid group"):
+                    await msgraph_fns.sync_all_group_membership(ROSTER, ids)
+                self.assertEqual(self.writes_to(GRAPH), [])
+
+    async def test_incomplete_group_listing_never_returns_partial_results(self):
+        for reply in (
+            None,
+            {},
+            {"value": [], "@odata.nextLink": 42},
+            {"value": [], "@odata.nextLink": None},
+            {"value": [], "@odata.nextLink": "  "},
+            {"value": [], "@odata.nextLink": "https://invalid.example/groups"},
+            web.json_response({"value": []}, status=206),
+            {"value": [], "@odata.nextLink": f"https://{GRAPH}/v1.0/users?$skiptoken=other"},
+            {"value": [], "@odata.nextLink": self.more_groups},
+        ):
+            with self.subTest(page=reply):
+                self.calls.clear()
+                self._set_group_continuation(reply)
+                with self.assertRaises(RuntimeError):
+                    await msgraph_fns.get_group_email_prefixes()
+                self.assertEqual(len(self.calls_to(GRAPH)), 2)
+
+    async def test_group_can_have_no_members_across_all_pages(self):
+        self.group_emails["altos"].clear()
+        self.assertEqual(await msgraph_fns.get_group_member_names("altos"), [])
+
+    async def test_sync_uses_later_members_and_is_idempotent(self):
+        self.group_emails["altos"].add("former@example.com")
+        members = "/v1.0/groups/id-altos/members"
+        removal = f"{members}/id-former/$ref"
+        self.route("POST", f"{GRAPH}{members}/$ref", None)
+        self.route("DELETE", GRAPH + removal, None)
+
+        await self.activity("push_to_aad", ROSTER)
+        self.assertEqual(self.calls_to(GRAPH, "POST"), [])
+        self.assertEqual(self.writes_to(GRAPH), [("DELETE", removal)])
+
+        self.group_emails["altos"].remove("former@example.com")
+        self.calls.clear()
+        await self.activity("push_to_aad", ROSTER)
+        self.assertEqual(self.writes_to(GRAPH), [])
+
+    async def test_invalid_member_page_prevents_all_membership_writes(self):
+        # Another group has a pending change even if the incomplete group is skipped.
+        self.group_emails["active"].add("former@example.com")
+        self.route("DELETE", f"{GRAPH}/v1.0/groups/id-active/members/id-former/$ref", None)
+
+        def members(call: Call):
+            if "$skiptoken" in call.url.query:
+                self._check_graph_auth(call)
+                return bad_page
+            return self._group_members(call)
+
+        self.route("GET", f"{GRAPH}/v1.0/groups/id-altos/members", members)
+        for bad_page in (
+            None,
+            {},
+            {"value": None},
+            {"value": "invalid"},
+            web.json_response({"value": []}, status=206),
+            {"value": [{"@odata.type": "#microsoft.graph.user", "id": _user_id(ZOE.email), "mail": "former@example.com"}]},
+            {"value": [], "@odata.nextLink": None},
+            {"value": [], "@odata.nextLink": f"https://{GRAPH}/v1.0/groups/id-tenors/members?$skiptoken=other"},
+            {"value": [{"@odata.type": "#microsoft.graph.user", "id": "id-incomplete"}]},
+        ):
+            with self.subTest(page=bad_page):
+                with self.assertRaises(RuntimeError):
+                    await self.activity("push_to_aad", ROSTER)
+                self.assertEqual(self.writes_to(GRAPH), [])
+
+
 class StartOrchestrationTests(SyncTestCase):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
@@ -298,9 +460,39 @@ class StartOrchestrationTests(SyncTestCase):
 
 
 class PullFromMondayTests(SyncTestCase):
+    async def test_incomplete_rosters_stop_before_either_push(self):
+        for status, cursor in [(206, None), (200, "more")]:
+            with self.subTest(status=status, cursor=cursor):
+                body = _monday_board([SAM])
+                body["data"]["boards"][0]["items_page"]["cursor"] = cursor
+                self.route("POST", "api.monday.com/v2", web.json_response(body, status=status))
+                context = MagicMock()
+                steps = FUNCTIONS[ORCHESTRATOR].get_user_function().orchestrator_function(context)
+                next(steps)
+                with self.assertRaises(RuntimeError) as failure:
+                    await self.activity("pull_from_monday", {})
+                with self.assertRaises(RuntimeError):
+                    steps.throw(failure.exception)
+                context.call_activity_with_retry.assert_called_once()
+                self.assertEqual(self.writes_to(GRAPH) + self.writes_to(GAGGLE), [])
+
+    async def test_http_failure_rejects_usable_roster(self):
+        partial = web.json_response(_monday_board([SAM]), status=500, reason="private detail")
+        self.route("POST", "api.monday.com/v2", partial)
+        with self.assertRaisesRegex(RuntimeError, r"^Monday roster request failed \(HTTP 500\)$"):
+            await self.activity("pull_from_monday", {})
+
+    async def test_graphql_errors_reject_partial_roster(self):
+        partial = _monday_board([SAM])
+        partial["errors"] = [{"message": "private detail"}]
+        self.route("POST", "api.monday.com/v2", partial)
+        with self.assertRaisesRegex(RuntimeError, "^Monday roster query returned errors$"):
+            await self.activity("pull_from_monday", {})
+
     async def test_roster_survives_the_trip_between_activities(self):
         self.assertEqual(await self.activity("pull_from_monday", {}), ROSTER)
         self.assertEqual(self.boards_queried, [DEFAULT_BOARD])
+        self.assertIn("cursor", self.calls_to("api.monday.com")[0].json["query"])
 
     async def test_board_from_webhook(self):
         await self.activity("pull_from_monday", {"boardId": 42})
@@ -343,6 +535,27 @@ class PushToAadTests(SyncTestCase):
                 ("POST", "/v1.0/groups/id-active/members/$ref"): reference,
                 ("POST", "/v1.0/groups/id-altos/members/$ref"): reference,
             },
+        )
+
+    async def test_duplicate_new_singer_is_invited_and_added_to_groups_once(self):
+        newbie = _user("New Comer", "Alto 1")
+        self.route("POST", f"{GRAPH}/v1.0/invitations", {"invitedUser": {"id": "id-new"}})
+        self.route("PATCH", f"{GRAPH}/v1.0/users/id-new", None)
+        self.route("POST", f"{GRAPH}/v1.0/users/id-new/extensions", _extension(newbie))
+        for group in ("active", "altos"):
+            self.route("POST", f"{GRAPH}/v1.0/groups/id-{group}/members/$ref", None)
+
+        await self.activity("push_to_aad", ROSTER + [newbie, newbie])
+
+        self.assertEqual(
+            self.writes_to(GRAPH),
+            [
+                ("PATCH", "/v1.0/users/id-new"),
+                ("POST", "/v1.0/groups/id-active/members/$ref"),
+                ("POST", "/v1.0/groups/id-altos/members/$ref"),
+                ("POST", "/v1.0/invitations"),
+                ("POST", "/v1.0/users/id-new/extensions"),
+            ],
         )
 
     async def test_changed_singer_is_patched_and_moved(self):
@@ -483,6 +696,14 @@ class PushToGaggleTests(SyncTestCase):
 
 
 class OrchestrationTests(SyncTestCase):
+    def test_failed_pull_stops_before_either_push(self):
+        context = MagicMock()
+        steps = FUNCTIONS[ORCHESTRATOR].get_user_function().orchestrator_function(context)
+        next(steps)
+        with self.assertRaisesRegex(RuntimeError, "pull failed"):
+            steps.throw(RuntimeError("pull failed"))
+        context.call_activity_with_retry.assert_called_once()
+
     async def test_full_sync(self):
         """Replays the orchestrator as the Durable Functions host would, running each activity it asks for"""
         orchestrate = FUNCTIONS[ORCHESTRATOR].get_user_function()
