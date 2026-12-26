@@ -54,8 +54,14 @@ async def list_webhooks(api_key: str, board_id: int) -> list[dict[str, Any]]:
     return (await _query(api_key, query, board=str(board_id)))["webhooks"]
 
 
+def _validate_limit(limit: int | None) -> None:
+    if limit is not None and limit < 0:
+        raise ValueError("--limit must be non-negative")
+
+
 async def create_webhooks(api_key: str, board_id: int, url: str, limit: int | None = None) -> list[str]:
     """Creates a webhook for everything we sync. Monday checks that the URL responds before accepting each one."""
+    _validate_limit(limit)
     query = "query ($boards: [ID!]) { boards(ids: $boards) { columns { id title } } }"
     columns = (await _query(api_key, query, boards=[str(board_id)]))["boards"][0]["columns"]
     column_ids = {parameterize(c["title"], "_"): c["id"] for c in columns}
@@ -104,9 +110,15 @@ async def main() -> None:
     commands.add_parser("list")
     create = commands.add_parser("create")
     create.add_argument("--url", default=WEBHOOK_URL)
-    create.add_argument("--limit", type=int, help="only create the first N, e.g. to try it out")
+    create.add_argument("--limit", type=int, help="only create the first N (N must be non-negative)")
     commands.add_parser("delete").add_argument("ids", nargs="+")
     args = parser.parse_args()
+
+    if args.command == "create":
+        try:
+            _validate_limit(args.limit)
+        except ValueError as exc:
+            create.error(str(exc))
 
     api_key = await get_api_key()
     if args.command == "list":
