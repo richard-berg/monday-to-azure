@@ -12,6 +12,7 @@ from unittest import skipIf
 from unittest.mock import MagicMock, patch
 
 import azure.functions as func
+import httpx
 from aiohttp import web
 from azure.durable_functions.models.utils import http_utils
 from azure.functions.durable_functions import ActivityTriggerConverter
@@ -306,6 +307,40 @@ class PullFromMondayTests(SyncTestCase):
         await self.activity("pull_from_monday", {"boardId": 42})
         self.assertEqual(self.boards_queried, [42])
 
+    async def test_http_failure_with_partial_roster(self):
+        self.route("POST", "api.monday.com/v2", web.json_response(_monday_board([SAM]), status=503))
+        with self.assertRaisesRegex(httpx.HTTPStatusError, "503"):
+            await self.activity("pull_from_monday", {})
+
+    async def test_graphql_errors_with_partial_roster(self):
+        response = _monday_board([SAM])
+        response["errors"] = [{"message": "Synthetic column lookup failure"}]
+        self.route("POST", "api.monday.com/v2", response)
+        with self.assertRaisesRegex(RuntimeError, "GraphQL") as failure:
+            await self.activity("pull_from_monday", {})
+        self.assertNotIn("Synthetic column lookup failure", str(failure.exception))
+        self.assertNotIn(SAM.email, str(failure.exception))
+
+    async def test_malformed_roster_collections(self):
+        board = _monday_board([SAM])["data"]["boards"][0]
+        for problem, boards in {
+            "boards object": {},
+            "missing board": [],
+            "multiple boards": [board, board],
+            "null board": [None],
+            "null page": [{"items_page": None}],
+            "items object": [{"items_page": {"items": {}}}],
+            "null item": [{"items_page": {"items": [None]}}],
+        }.items():
+            with self.subTest(problem=problem):
+                self.route("POST", "api.monday.com/v2", {"data": {"boards": boards}})
+                with self.assertRaisesRegex(RuntimeError, "Malformed Monday roster"):
+                    await self.activity("pull_from_monday", {})
+
+    async def test_empty_items_array_without_errors_is_valid(self):
+        self.route("POST", "api.monday.com/v2", _monday_board([]) | {"errors": []})
+        self.assertEqual(await self.activity("pull_from_monday", {}), [])
+
 
 class PushToAadTests(SyncTestCase):
     async def test_no_writes_when_already_in_sync(self):
@@ -510,6 +545,19 @@ class OrchestrationTests(SyncTestCase):
         self.assertEqual(state["output"], [])
         self.assertEqual(activities_run, ["pull_from_monday", "push_to_gaggle", "push_to_aad"])
         self.assertEqual(self.writes_to(GRAPH) + self.writes_to(GAGGLE), [])
+
+    def test_failed_pull_stops_before_either_destination(self):
+        orchestrator = FUNCTIONS[ORCHESTRATOR].get_user_function().orchestrator_function
+        context = MagicMock()
+        steps = orchestrator(context)
+
+        next(steps)
+        with self.assertRaisesRegex(Exception, "Monday pull failed"):
+            steps.throw(Exception("Monday pull failed"))
+
+        context.call_activity_with_retry.assert_called_once()
+        self.assertEqual(context.call_activity_with_retry.call_args.args[0]._function._name, "pull_from_monday")
+        context.call_activity.assert_not_called()
 
     def test_one_destination_failing_does_not_stop_the_other(self):
         orchestrator = FUNCTIONS[ORCHESTRATOR].get_user_function().orchestrator_function
