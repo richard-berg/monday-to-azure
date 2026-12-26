@@ -712,6 +712,28 @@ class OrchestrationTests(SyncTestCase):
         await self._run_sync({})
         self.assertEqual(self.writes_to(GRAPH) + self.writes_to(GAGGLE), [])
 
+    async def test_full_sync_social_opt_out_removes_only_social_memberships(self) -> None:
+        opted_out = replace(SAM, social_emails="")
+        self.roster[self.roster.index(SAM)] = opted_out
+        user_id = _user_id(SAM.email)
+        extension_path = f"/v1.0/users/{user_id}/extensions/{EXTENSION}"
+        graph_member = f"/v1.0/groups/id-social/members/{user_id}/$ref"
+        gaggle_member = f"/api/v3/group/social@gaggle.cantorinewyork.com/member/{SAM.email}"
+        self.route("PATCH", GRAPH + extension_path, None)
+        self.route("DELETE", GRAPH + graph_member, None)
+        self.route("DELETE", GAGGLE + gaggle_member, None)
+
+        await self._run_sync({})
+
+        self.assertEqual(self.writes_to(GRAPH), [("DELETE", graph_member), ("PATCH", extension_path)])
+        self.assertEqual(self.writes_to(GAGGLE), [("DELETE", gaggle_member)])
+
+        (extension,) = self.calls_to(GRAPH, "PATCH")
+        body = extension.json
+        optional_metadata = {"id": EXTENSION, "@odata.type": "#microsoft.graph.openTypeExtension"}
+        expected = _extension(opted_out) | {k: v for k, v in optional_metadata.items() if k in body}
+        self.assertEqual(body, expected)
+
     def test_one_destination_failing_does_not_stop_the_other(self):
         orchestrator = FUNCTIONS[ORCHESTRATOR].get_user_function().orchestrator_function
         context = MagicMock()
