@@ -7,6 +7,7 @@ These are the tests to trust when upgrading Python or any dependency.
 import asyncio
 import json
 import sys
+import traceback
 from typing import Any
 from unittest import skipIf
 from unittest.mock import MagicMock, patch
@@ -311,6 +312,66 @@ class PullFromMondayTests(SyncTestCase):
     async def test_board_from_webhook(self):
         await self.activity("pull_from_monday", {"boardId": 42})
         self.assertEqual(self.boards_queried, [42])
+
+    async def _assert_pull_rejected(self, response: web.Response, *private_values: str) -> None:
+        self.route("POST", "api.monday.com/v2", response)
+        previous_calls = len(self.calls_to("api.monday.com", "POST"))
+        with self.assertRaises(Exception) as failure:
+            await self.activity("pull_from_monday", {})
+        self.assertGreater(len(self.calls_to("api.monday.com", "POST")), previous_calls)
+
+        if response.status != 200:
+            self.assertIn(str(response.status), str(failure.exception))
+        diagnostic = "".join(traceback.format_exception(failure.exception))
+        for value in (SAM.name, SAM.email, *private_values):
+            self.assertNotIn(value, diagnostic)
+
+        # Deliver the actual pull failure after Durable Functions exhausts its retries.
+        orchestrator = FUNCTIONS[ORCHESTRATOR].get_user_function().orchestrator_function
+        context = MagicMock()
+        steps = orchestrator(context)
+        next(steps)
+        with self.assertRaises(Exception) as propagated:
+            steps.throw(failure.exception)
+        self.assertNotIsInstance(propagated.exception, StopIteration)
+        context.call_activity_with_retry.assert_called_once()
+        self.assertEqual(context.call_activity_with_retry.call_args.args[0]._function._name, "pull_from_monday")
+        context.call_activity.assert_not_called()
+
+    async def test_http_error_with_partial_roster(self):
+        response = web.json_response(_monday_board([SAM]), status=503, reason=BEN.email)
+        await self._assert_pull_rejected(response, BEN.email)
+
+    async def test_partial_content_with_plausible_roster(self):
+        await self._assert_pull_rejected(web.json_response(_monday_board([SAM]), status=206))
+
+    async def test_redirect_with_private_location(self):
+        location = f"https://redirect.test/{TESS.email}"
+        response = web.json_response(_monday_board([SAM]), status=302, headers={"Location": location})
+        await self._assert_pull_rejected(response, TESS.email)
+
+    async def test_graphql_errors_with_partial_roster(self):
+        message = "Synthetic column lookup failure"
+        body = _monday_board([SAM]) | {"errors": [{"message": message}]}
+        await self._assert_pull_rejected(web.json_response(body), message)
+
+    async def test_malformed_roster_collections(self):
+        board = _monday_board([SAM])["data"]["boards"][0]
+        for problem, boards in {
+            "boards object": {},
+            "missing board": [],
+            "multiple boards": [board, board],
+            "null board": [None],
+            "null page": [{"items_page": None}],
+            "items object": [{"items_page": {"items": {}}}],
+            "null item": [{"items_page": {"items": [None]}}],
+        }.items():
+            with self.subTest(problem=problem):
+                await self._assert_pull_rejected(web.json_response({"data": {"boards": boards}}))
+
+    async def test_empty_items_array_without_errors_is_valid(self):
+        self.route("POST", "api.monday.com/v2", _monday_board([]) | {"errors": []})
+        self.assertEqual(await self.activity("pull_from_monday", {}), [])
 
 
 class PushToAadTests(SyncTestCase):
