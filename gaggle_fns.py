@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import logging
 import os
 from typing import Any, Coroutine
+from urllib.parse import quote
 
 import httpx
 from email_lists import (
@@ -34,6 +35,10 @@ def _list_email(email_list: EmailList) -> str:
 
 def _list_url(email_list: EmailList) -> str:
     return f"https://api.gaggle.email/api/v3/group/{_list_email(email_list)}"
+
+
+def _member_url(email_list: EmailList, email: str) -> str:
+    return f"{_list_url(email_list)}/member/{quote(email, safe='')}"
 
 
 async def _request(client: httpx.AsyncClient, method: str, url: str, json: object = None) -> httpx.Response:
@@ -81,13 +86,13 @@ async def _add_group_members(
 
 async def _update_group_member(client: httpx.AsyncClient, email_list: EmailList, member: EmailListMember):
     logging.info("Updating Gaggle group member")
-    url = f"{_list_url(email_list)}/member/{member.email}"
+    url = _member_url(email_list, member.email)
     await _request(client, "POST", url, json=member.as_dict())
 
 
 async def _remove_group_member(client: httpx.AsyncClient, email_list: EmailList, member: EmailListMember):
     logging.info("Removing Gaggle group member")
-    url = f"{_list_url(email_list)}/member/{member.email}"
+    url = _member_url(email_list, member.email)
     try:
         await _request(client, "DELETE", url)
     except httpx.HTTPStatusError as e:

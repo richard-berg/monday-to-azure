@@ -760,6 +760,35 @@ class PushToGaggleTests(SyncTestCase):
         (post,) = self.calls_to(GAGGLE, "POST")
         self.assertEqual(post.json, {"email": ZOE.email, "name": "Zoë Alto"})
 
+    async def test_name_update_encodes_member_address_as_one_segment(self) -> None:
+        member = replace(QUIET, email="quinn#tag/one+%2F@example.com", social_emails="Yes")
+        self.roster[self.roster.index(QUIET)] = member
+        self.gaggle_names["social"][member.email] = "Previous Name"
+        path = self._url("social", f"member/{member.email}")
+        self.route("POST", GAGGLE + path, None)
+
+        await self.activity("push_to_gaggle", self.roster)
+
+        self.assertEqual(self.writes_to(GAGGLE), [("POST", path)])
+        (post,) = self.calls_to(GAGGLE, "POST")
+        self.assertEqual(post.url.raw_path, self._url("social", "member/quinn%23tag%2Fone%2B%252F%40example.com"))
+        self.assertFalse(post.url.query)
+        self.assertEqual(post.json, {"email": member.email, "name": member.name})
+
+    async def test_removal_encodes_member_address_as_one_segment(self) -> None:
+        email = "former?team=one/two#tag@example.com"
+        self.gaggle_names["active"][email] = "Former Member"
+        path = self._url("active", f"member/{email}")
+        self.route("DELETE", GAGGLE + path, None)
+
+        await self.activity("push_to_gaggle", ROSTER)
+
+        self.assertEqual(self.writes_to(GAGGLE), [("DELETE", path)])
+        (delete,) = self.calls_to(GAGGLE, "DELETE")
+        self.assertEqual(delete.url.raw_path, self._url("active", "member/former%3Fteam%3Done%2Ftwo%23tag%40example.com"))
+        self.assertFalse(delete.url.query)
+        self.assertEqual(delete.body, b"")
+
     def _assert_name_update_attempts(self, path: str, attempts: int) -> None:
         self.assertEqual(self.writes_to(GAGGLE), [("POST", path)] * attempts)
         self.assertEqual(self.writes_to(GRAPH), [])
