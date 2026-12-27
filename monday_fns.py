@@ -51,6 +51,14 @@ def valid_email(email: object) -> bool:
     # Check DNS syntax on the encoded labels. Valid international names can contain
     # combining marks that are not alphanumeric on their own.
     try:
+        # Punycode can hide a leading/trailing hyphen or other invalid ASCII
+        # characters in a mixed Unicode label. Check the source labels too.
+        normalized = unicodedata.normalize("NFKC", domain).replace("。", ".")
+        for source in normalized.split("."):
+            if not source or source.startswith("-") or source.endswith("-"):
+                return False
+            if any(c.isascii() and not c.isalnum() and c != "-" for c in source):
+                return False
         encoded = domain.encode("idna")
     except UnicodeError:
         return False
