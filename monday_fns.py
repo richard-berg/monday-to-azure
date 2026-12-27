@@ -69,6 +69,15 @@ async def get_monday_roster(api_key: str, webhook_event: dict) -> list[MondayUse
     outer_json = {"query": query, "variables": vars}
     async with httpx.AsyncClient() as client:
         response = await client.post(url=API_URL, json=outer_json, headers=headers)
-    j = json.loads(response.text)
-    roster = [MondayUser.from_board_api(item) for item in j["data"]["boards"][0]["items_page"]["items"]]
-    return roster
+    # HTTPX treats partial content as success. Keep response details out of the error.
+    if not response.is_success or response.status_code == 206:
+        raise RuntimeError(f"Monday roster request failed (HTTP {response.status_code})")
+
+    # GraphQL can return partial data alongside errors. We requested exactly one board.
+    match response.json():
+        case {"errors": errors} if errors:
+            raise RuntimeError("Monday roster query returned GraphQL errors")
+        case {"data": {"boards": [{"items_page": {"items": items}}]}}:
+            if isinstance(items, list) and all(isinstance(item, dict) for item in items):
+                return [MondayUser.from_board_api(item) for item in items]
+    raise RuntimeError("Malformed Monday roster response")
