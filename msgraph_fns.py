@@ -25,7 +25,7 @@ from msgraph.generated.users.users_request_builder import UsersRequestBuilder
 
 
 from email_lists import EMAIL_LISTS, USERS_IN_EVERY_EMAIL_LIST, YES, EmailList
-from monday_fns import MondayUser, read_json_object, valid_email, validate_roster
+from monday_fns import MondayUser, email_key, read_json_object, valid_email, validate_roster
 
 MSGRAPH_SCOPES = ["https://graph.microsoft.com/.default"]
 
@@ -158,9 +158,9 @@ def _directory_ids(entries: Iterable[tuple[str | None, str | None]]) -> dict[str
             continue  # Directory objects with null mail are not email identities.
         if not valid_email(email):
             raise RuntimeError("Missing or invalid directory email")
-        if email.casefold() in by_email:
+        if email_key(email) in by_email:
             raise RuntimeError("Conflicting directory identities")
-        by_email[email.casefold()] = (email, user_id)
+        by_email[email_key(email)] = (email, user_id)
     return dict(by_email.values())
 
 
@@ -326,10 +326,10 @@ async def _plan_memberships(
         raise RuntimeError("Missing managed group in AAD")
 
     # Never reinterpret a case-only mismatch as a new guest and a departure.
-    addresses = {email.casefold(): email for email in ids}
+    addresses = {email_key(email): email for email in ids}
     requested = {user.email for user in roster}
     for email in requested | USERS_IN_EVERY_EMAIL_LIST:
-        if addresses.setdefault(email.casefold(), email) != email:
+        if addresses.setdefault(email_key(email), email) != email:
             raise RuntimeError("Conflicting directory identities")
     available = set(ids)
     if creating_guests:

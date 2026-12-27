@@ -426,6 +426,7 @@ class GraphPaginationTests(SyncTestCase):
     async def test_later_unrelated_mail_alias_does_not_block_managed_membership(self):
         self._set_group_continuation({
             "value": [{"id": "id-other", "mailEnabled": True, "mail": "c#team@example.com"},
+                      {"id": "id-punycode", "mailEnabled": True, "mail": "team@xn--fa-hia.example"},
                       {"id": "id-international", "mailEnabled": True, "mail": "team@उदाहरण.भारत"}]
         })
         self.group_emails["basses"].remove(BEN.email)
@@ -780,10 +781,16 @@ class PullFromMondayTests(SyncTestCase):
                       "c#team@example.com", "a?b@example.com",
                       ".x@example.com", "x.@example.com", "a..b@example.com", "x@-example.com",
                       "ben@-é.example", "ben@é-.example", "ben@test。-é.example", "ben@é_.example",
-                      "x@example-.com", "a%2Fb@example.com", "x@example.com.", "x@exam_ple.com",
+                      "x@xn--0.example", "x@example-.com", "a%2Fb@example.com", "x@example.com.", "x@exam_ple.com",
                       f"{'a' * 65}@example.com", f"x@{'a' * 64}.example.com", "x@" + "a." * 125 + "com"):
             with self.subTest(email=email):
                 await self._assert_rejected(_monday_board([SAM, replace(BEN, email=email)]))
+
+    async def test_equivalent_domain_spellings_cannot_split_an_identity(self):
+        for domain, alias in (("example.com", "example。com"), ("é.example", "xn--9ca.example")):
+            with self.subTest(domain=domain):
+                users = [replace(BEN, email="ben@" + domain), replace(SAM, email="ben@" + alias)]
+                await self._assert_rejected(_monday_board(users))
 
     async def test_maximum_length_domain_label_is_accepted(self):
         self.roster = [replace(SAM, email=f"x@{'a' * 63}.example.com")]
@@ -1070,6 +1077,13 @@ class PushToAadTests(SyncTestCase):
         await msgraph_fns.sync_all_group_membership(ROSTER)
         self.assertEqual(self.writes_to(GRAPH), [])
         self.assertEqual(sum(c.url.path == "/v1.0/users" for c in self.calls_to(GRAPH)), 1)
+
+    async def test_equivalent_directory_domains_cannot_invite_or_remove(self):
+        self.aad_users[SAM.email]["mail"] = "ben@bücher.example"
+        self.aad_users[BEN.email]["mail"] = "ben@xn--bcher-kva.example"
+        with self.assertRaises(RuntimeError):
+            await self.activity("push_to_aad", ROSTER)
+        self.assertEqual(self.writes_to(GRAPH), [])
 
     async def test_case_only_directory_difference_cannot_invite_or_remove(self):
         self.aad_users[SAM.email]["mail"] = SAM.email.upper()

@@ -39,6 +39,15 @@ def read_json_object(response: httpx.Response) -> dict:
     return body
 
 
+def _domain_key(domain: str) -> bytes:
+    # HTTPX uses IDNA 2008. Validate ASCII A-labels as well as Unicode input.
+    host = httpx.URL(host=domain.lower())
+    key = host.raw_host
+    if httpx.URL(host=host.host).raw_host != key:
+        raise UnicodeError("Invalid domain")
+    return key
+
+
 def valid_email(email: object) -> bool:
     if not isinstance(email, str) or not email.isprintable() or any(c.isspace() for c in email):
         return False
@@ -53,25 +62,29 @@ def valid_email(email: object) -> bool:
     try:
         # Punycode can hide a leading/trailing hyphen or other invalid ASCII
         # characters in a mixed Unicode label. Check the source labels too.
-        encoded = domain.encode("idna").lower()
-        decoded = encoded.decode("idna")
-        if decoded.encode("idna").lower() != encoded:
-            return False
-        normalized = unicodedata.normalize("NFKC", decoded)
+        normalized = unicodedata.normalize("NFKC", domain).replace("。", ".")
         for source in normalized.split("."):
             if not source or source.startswith("-") or source.endswith("-"):
                 return False
             if any(c.isascii() and not c.isalnum() and c != "-" for c in source):
                 return False
-        encoded = domain.encode("idna")
-    except UnicodeError:
+        encoded = _domain_key(domain)
+    except (UnicodeError, httpx.InvalidURL):
         return False
     for label in encoded.split(b"."):
-        if not label or label.startswith(b"-") or label.endswith(b"-") or not label.replace(b"-", b"").isalnum():
+        if not 1 <= len(label) <= 63 or label.startswith(b"-") or label.endswith(b"-"):
+            return False
+        if not label.replace(b"-", b"").isalnum():
             return False
     domain_size = len(encoded)
     local_size = len(local.encode("utf-8"))
     return local_size <= 64 and local_size + 1 + domain_size <= 254
+
+
+def email_key(email: str) -> str:
+    """Compare validated identities without changing the source address used for writes."""
+    local, _, domain = email.partition("@")
+    return local.casefold() + "@" + _domain_key(domain).decode("ascii")
 
 
 def _valid_roster_email(email: str) -> bool:
@@ -139,7 +152,7 @@ def validate_roster(roster: list[MondayUser]) -> list[MondayUser]:
             or not _valid_roster_email(user.email)
         ):
             raise RuntimeError("Invalid Monday roster entry")
-        if unique.setdefault(user.email.casefold(), user) != user:
+        if unique.setdefault(email_key(user.email), user) != user:
             raise RuntimeError("Conflicting Monday roster entries")
     return list(unique.values())
 
