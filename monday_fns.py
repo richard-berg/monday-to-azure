@@ -53,7 +53,11 @@ def valid_email(email: object) -> bool:
     try:
         # Punycode can hide a leading/trailing hyphen or other invalid ASCII
         # characters in a mixed Unicode label. Check the source labels too.
-        normalized = unicodedata.normalize("NFKC", domain).replace("。", ".")
+        encoded = domain.encode("idna").lower()
+        decoded = encoded.decode("idna")
+        if decoded.encode("idna").lower() != encoded:
+            return False
+        normalized = unicodedata.normalize("NFKC", decoded)
         for source in normalized.split("."):
             if not source or source.startswith("-") or source.endswith("-"):
                 return False
