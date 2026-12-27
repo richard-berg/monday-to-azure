@@ -82,6 +82,9 @@ def monday_sync_orchestrator(context: durable_func.DurableOrchestrationContext):
     retry_options = durable_func.RetryOptions(5000, 2)
     webhook_event = context.get_input()
     roster = yield context.call_activity_with_retry(pull_from_monday, retry_options, webhook_event)
+    # An empty board is a valid query result, but cannot authorize mass removals.
+    if not roster:
+        raise RuntimeError("Cannot reconcile an empty Monday roster")
 
     # A problem with one destination shouldn't stop us from updating the other
     errors = []
