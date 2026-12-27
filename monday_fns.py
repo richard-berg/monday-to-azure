@@ -41,10 +41,12 @@ def read_json_object(response: httpx.Response) -> dict:
 
 def _domain_key(domain: str) -> bytes:
     # HTTPX uses IDNA 2008. Validate ASCII A-labels as well as Unicode input.
-    host = httpx.URL(host=domain.lower())
-    key = host.raw_host
-    if httpx.URL(host=host.host).raw_host != key:
-        raise UnicodeError("Invalid domain")
+    key = httpx.URL(host=domain.lower()).raw_host
+    for label in key.split(b"."):
+        if label.startswith(b"xn--"):
+            decoded = httpx.URL(host=label.decode("ascii")).host
+            if httpx.URL(host=decoded).raw_host != label:
+                raise UnicodeError("Invalid domain")
     return key
 
 

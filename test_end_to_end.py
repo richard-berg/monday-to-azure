@@ -781,7 +781,7 @@ class PullFromMondayTests(SyncTestCase):
                       "c#team@example.com", "a?b@example.com",
                       ".x@example.com", "x.@example.com", "a..b@example.com", "x@-example.com",
                       "ben@-é.example", "ben@é-.example", "ben@test。-é.example", "ben@é_.example",
-                      "x@xn--0.example", "x@example-.com", "a%2Fb@example.com", "x@example.com.", "x@exam_ple.com",
+                      "x@xn--0.example", "x@sub.xn--0.example", "x@example-.com", "a%2Fb@example.com", "x@example.com.", "x@exam_ple.com",
                       f"{'a' * 65}@example.com", f"x@{'a' * 64}.example.com", "x@" + "a." * 125 + "com"):
             with self.subTest(email=email):
                 await self._assert_rejected(_monday_board([SAM, replace(BEN, email=email)]))
