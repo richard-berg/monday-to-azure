@@ -425,7 +425,8 @@ class GraphPaginationTests(SyncTestCase):
 
     async def test_later_unrelated_mail_alias_does_not_block_managed_membership(self):
         self._set_group_continuation({
-            "value": [{"id": "id-other", "mailEnabled": True, "mail": "c#team@example.com"}]
+            "value": [{"id": "id-other", "mailEnabled": True, "mail": "c#team@example.com"},
+                      {"id": "id-international", "mailEnabled": True, "mail": "team@उदाहरण.भारत"}]
         })
         self.group_emails["basses"].remove(BEN.email)
         add_path = "/v1.0/groups/id-basses/members/$ref"
@@ -800,6 +801,28 @@ class PullFromMondayTests(SyncTestCase):
 
     async def test_valid_name_change_reaches_both_destinations_without_membership_changes(self):
         renamed = replace(BEN, name="Benny Bass")
+        self.roster = [renamed if u is BEN else u for u in ROSTER]
+        paths = [
+            f"/api/v3/group/{group}@gaggle.cantorinewyork.com/member/{BEN.email}"
+            for group in ("active", "basses")
+        ]
+        for path in paths:
+            self.route("POST", GAGGLE + path, None)
+        self.route("PATCH", f"{GRAPH}/v1.0/users/id-ben", None)
+
+        roster = await self.activity("pull_from_monday", {"boardId": 42})
+        self.assertEqual(roster, self.roster)
+        await self.activity("push_to_gaggle", roster)
+        await self.activity("push_to_aad", roster)
+
+        self.assertEqual(self.writes_to(GAGGLE), [("POST", path) for path in paths])
+        for call in self.calls_to(GAGGLE, "POST"):
+            self.assertEqual(call.json, {"email": BEN.email, "name": renamed.name})
+        self.assertEqual(self.writes_to(GRAPH), [("PATCH", "/v1.0/users/id-ben")])
+        self.assertEqual(self.calls_to(GRAPH, "PATCH")[0].json["displayName"], renamed.name)
+
+    async def test_nonbreaking_space_in_roster_name_reaches_both_destinations(self):
+        renamed = replace(BEN, name="Ben\u00a0Bass")
         self.roster = [renamed if u is BEN else u for u in ROSTER]
         paths = [
             f"/api/v3/group/{group}@gaggle.cantorinewyork.com/member/{BEN.email}"

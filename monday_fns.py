@@ -1,5 +1,6 @@
 import json
 import re
+import unicodedata
 from dataclasses import asdict, dataclass
 from typing import Type
 
@@ -47,14 +48,16 @@ def valid_email(email: object) -> bool:
         or any(c in local for c in '<>()[],;:"\\')
     ):
         return False
-    for label in domain.split("."):
-        if not label or label.startswith("-") or label.endswith("-") or not label.replace("-", "").isalnum():
-            return False
-    # IDNA encoding enforces the 63-octet limit on individual DNS labels.
+    # Check DNS syntax on the encoded labels. Valid international names can contain
+    # combining marks that are not alphanumeric on their own.
     try:
-        domain_size = len(domain.encode("idna"))
+        encoded = domain.encode("idna")
     except UnicodeError:
         return False
+    for label in encoded.split(b"."):
+        if not label or label.startswith(b"-") or label.endswith(b"-") or not label.replace(b"-", b"").isalnum():
+            return False
+    domain_size = len(encoded)
     local_size = len(local.encode("utf-8"))
     return local_size <= 64 and local_size + 1 + domain_size <= 254
 
@@ -113,7 +116,13 @@ def validate_roster(roster: list[MondayUser]) -> list[MondayUser]:
     for user in roster:
         if (
             not isinstance(user, MondayUser)
-            or not all(isinstance(value, str) and value.isprintable() for value in vars(user).values())
+            or not all(
+                isinstance(value, str)
+                and (value.isprintable() or (
+                    key == "name" and all(c.isprintable() or unicodedata.category(c) == "Zs" for c in value)
+                ))
+                for key, value in vars(user).items()
+            )
             or not user.name.strip()
             or not _valid_roster_email(user.email)
         ):
