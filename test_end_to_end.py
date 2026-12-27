@@ -423,6 +423,20 @@ class GraphPaginationTests(SyncTestCase):
         self.assertEqual(sum(c.url.path == "/v1.0/groups" for c in self.calls_to(GRAPH)), 2)
         self.assertEqual(self.writes_to(GRAPH), [("PATCH", patch_path), ("POST", add_path)])
 
+    async def test_later_unrelated_mail_alias_does_not_block_managed_membership(self):
+        self._set_group_continuation({
+            "value": [{"id": "id-other", "mailEnabled": True, "mail": "c#team@example.com"}]
+        })
+        self.group_emails["basses"].remove(BEN.email)
+        add_path = "/v1.0/groups/id-basses/members/$ref"
+        self.route("POST", GRAPH + add_path, None)
+        ids = {email: user["id"] for email, user in self.aad_users.items()}
+
+        await msgraph_fns.sync_all_group_membership(ROSTER, ids)
+
+        self.assertEqual(sum(c.url.path == "/v1.0/groups" for c in self.calls_to(GRAPH)), 2)
+        self.assertEqual(self.writes_to(GRAPH), [("POST", add_path)])
+
     async def test_public_listing_rejects_missing_name(self):
         self.route("GET", f"{GRAPH}/v1.0/groups/id-altos/members", {
             "value": [{"@odata.type": "#microsoft.graph.user", "id": "id-incomplete"}]
@@ -762,6 +776,7 @@ class PullFromMondayTests(SyncTestCase):
     async def test_invalid_roster_email_never_reaches_destinations(self):
         for email in ("", "  ", "private detail", "x@", "@example.com", "a b@example.com",
                       "x@@example.com", "a@example..com", "a/b@example.com", "a\n@example.com",
+                      "c#team@example.com", "a?b@example.com",
                       ".x@example.com", "x.@example.com", "a..b@example.com", "x@-example.com",
                       "x@example-.com", "a%2Fb@example.com", "x@example.com.", "x@exam_ple.com",
                       f"{'a' * 65}@example.com", f"x@{'a' * 64}.example.com", "x@" + "a." * 125 + "com"):
@@ -997,10 +1012,23 @@ class PushToAadTests(SyncTestCase):
                 self.assertNotIn("private", str(failure.exception))
                 self.assertEqual(self.writes_to(GRAPH) + self.writes_to(GAGGLE), [])
 
+    async def test_unicode_space_in_off_roster_name_allows_membership_update(self):
+        self.aad_users["former@example.com"]["displayName"] = "Former\u00a0Singer"
+        self.group_emails["basses"].remove(BEN.email)
+        add_path = "/v1.0/groups/id-basses/members/$ref"
+        self.route("POST", GRAPH + add_path, None)
+
+        await self.activity("push_to_aad", ROSTER)
+
+        self.assertEqual(self.writes_to(GRAPH), [("POST", add_path)])
+
     async def test_missing_selected_name_cannot_trigger_attribute_updates(self):
         original = self.aad_users[SAM.email]
         without_name = {k: v for k, v in original.items() if k != "displayName"}
-        for fields in ({}, {"displayName": None}, {"displayName": ""}, {"displayName": "  "}):
+        for fields in (
+            {}, {"displayName": None}, {"displayName": ""}, {"displayName": "  "},
+            {"displayName": "\u00a0"}, {"displayName": "Sam\nSoprano"}, {"displayName": "Sam\x00Soprano"},
+        ):
             with self.subTest(fields=fields):
                 self.aad_users[SAM.email] = {**without_name, **fields}
                 with self.assertRaisesRegex(RuntimeError, "^Missing display name in AAD user$"):

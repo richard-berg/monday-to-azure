@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import unicodedata
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Iterable, TypeGuard
 
@@ -166,7 +167,11 @@ def _directory_ids(entries: Iterable[tuple[str | None, str | None]]) -> dict[str
 def _validate_directory_user(row: dict, fields: set[str]) -> None:
     # A missing selected name would otherwise look like a requested rename.
     name = row.get("displayName")
-    if "display_name" in fields and (not isinstance(name, str) or not name.strip() or not name.isprintable()):
+    if "display_name" in fields and (
+        not isinstance(name, str)
+        or not name.strip()
+        or any(not c.isprintable() and unicodedata.category(c) != "Zs" for c in name)
+    ):
         raise RuntimeError("Missing display name in AAD user")
     if (
         "mail" not in row

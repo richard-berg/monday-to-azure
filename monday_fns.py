@@ -39,14 +39,12 @@ def read_json_object(response: httpx.Response) -> dict:
 
 
 def valid_email(email: object) -> bool:
-    # These addresses also become path components in membership requests.
     if not isinstance(email, str) or not email.isprintable() or any(c.isspace() for c in email):
         return False
     local, _, domain = email.partition("@")
     if (
         not local or not domain or local.startswith(".") or local.endswith(".") or ".." in email
-        or any(c in local for c in '<>()[],;:"\\/?#')
-        or re.search(r"%[0-9a-fA-F]{2}", local)
+        or any(c in local for c in '<>()[],;:"\\')
     ):
         return False
     for label in domain.split("."):
@@ -59,6 +57,11 @@ def valid_email(email: object) -> bool:
         return False
     local_size = len(local.encode("utf-8"))
     return local_size <= 64 and local_size + 1 + domain_size <= 254
+
+
+def _valid_roster_email(email: str) -> bool:
+    # Gaggle interpolates roster addresses into URL paths. Graph uses directory IDs.
+    return valid_email(email) and not re.search(r"[/?#]|%[0-9a-fA-F]{2}", email)
 
 
 @dataclass(frozen=True)
@@ -112,7 +115,7 @@ def validate_roster(roster: list[MondayUser]) -> list[MondayUser]:
             not isinstance(user, MondayUser)
             or not all(isinstance(value, str) and value.isprintable() for value in vars(user).values())
             or not user.name.strip()
-            or not valid_email(user.email)
+            or not _valid_roster_email(user.email)
         ):
             raise RuntimeError("Invalid Monday roster entry")
         if unique.setdefault(user.email.casefold(), user) != user:
